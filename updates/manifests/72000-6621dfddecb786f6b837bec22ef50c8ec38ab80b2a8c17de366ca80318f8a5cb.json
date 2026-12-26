@@ -1,0 +1,23 @@
+{
+  "changelog": "## 更新内容\n\n1. **修复暂停层误报打印错误的问题。** 到达预设暂停层时弹窗提醒，可选择继续打印或稍后处理。\n2. **增加打印成功提醒。** 打印完成后发送通知并播放系统默认提示音，支持在设置中关闭。\n3. **支持 Home Assistant 温湿度计。** 支持组合温度和湿度实体，也可单独显示其中一项。\n4. 统一温湿度计的更新时间显示，使用面板最近一次成功获取数据的时间。\n5. **初步支持 AMS 2 Pro 烘干。** 支持设置烘干温度、时长、转动料盘，控制烘干启停及查看剩余时间。该功能尚未经过实机验证。\n\n[更新日志与截图](https://github.com/daxiaamu/BambuMonitorPro/blob/v1.4.64/docs/v1.4.64/README.md)\n",
+  "channel": "stable",
+  "maxForcedVersionCode": 0,
+  "policyRevision": 72000,
+  "publishedAt": "2026-12-26T22:47:49Z",
+  "schemaVersion": 1,
+  "sha256": "80089270ab2607af6ef73f5c18edf4172c8390ec635fd9118b0d58f5aaab5b16",
+  "size": 31030012,
+  "urls": [
+    "https://v6.gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://gh.monlor.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://gh.3w.pm/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://v6.gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://ghproxy.vip/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://ghproxy.net/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk",
+    "https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.64/BambuMonitorPro-1.4.64.apk"
+  ],
+  "versionCode": 72,
+  "versionName": "1.4.64"
+}
