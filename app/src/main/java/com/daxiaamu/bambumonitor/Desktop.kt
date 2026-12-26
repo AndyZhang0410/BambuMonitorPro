@@ -43,6 +43,8 @@ private fun Context.ownsHome():Boolean {
 }
 
 @Composable internal fun DesktopPanel(activity:MainActivity){
+    val cfg by activity.app.config.collectAsState()
+    var showAlertHelp by remember{mutableStateOf(false)}
     var revision by remember{mutableIntStateOf(0)}
     DisposableEffect(activity){
         val listener=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_RESUME)revision++}
@@ -54,6 +56,7 @@ private fun Context.ownsHome():Boolean {
     val allowed=remember(revision){activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(pkg)}
     val manager=activity.getSystemService(NotificationManager::class.java)
     val channelBlocked=remember(revision){manager.getNotificationChannel("printer")?.importance==NotificationManager.IMPORTANCE_NONE}
+    val alertChannel=remember(revision){manager.getNotificationChannel(SUCCESS_CHANNEL)}
     val notifications=remember(revision){manager.areNotificationsEnabled()}
     val result=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){revision++}
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){revision++}
@@ -72,6 +75,19 @@ private fun Context.ownsHome():Boolean {
         launch(Intent(Settings.ACTION_HOME_SETTINGS),Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),Intent(Settings.ACTION_SETTINGS))
     }
     val details=Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$pkg"))
+    fun enableNotifications(channel:String?=null){
+        val system=Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,pkg)
+        when{
+            Build.VERSION.SDK_INT>=33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED &&
+                !activity.getPreferences(Context.MODE_PRIVATE).getBoolean("asked_notifications",false) -> {
+                activity.getPreferences(Context.MODE_PRIVATE).edit().putBoolean("asked_notifications",true).apply()
+                permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            notifications && channel!=null -> launch(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE,pkg).putExtra(Settings.EXTRA_CHANNEL_ID,channel),system,details)
+            else -> launch(system,details)
+        }
+    }
     Tile(Modifier.fillMaxWidth(),compact=true){
         Row(verticalAlignment=Alignment.CenterVertically){
             Txt("常驻监控",17,White,true,Modifier.weight(1f))
@@ -83,20 +99,24 @@ private fun Context.ownsHome():Boolean {
                 launch(Intent(Settings.ACTION_SETTINGS))
             }
         }
+        SwitchRow("打印成功提醒",cfg.printSuccessAlert,onHelp={showAlertHelp=true}){enabled->
+            if(activity.app.save(activity.app.config.value.copy(printSuccessAlert=enabled)) && enabled && !notifications)
+                enableNotifications()
+        }
+        if(showAlertHelp)Sheet("打印成功提醒",{showAlertHelp=false}){
+            Txt("打印成功后发送一条通知，播放系统默认通知音。暂停、取消和失败时不会提醒。",16,White,lines=4)
+            Hint("声音受手机通知音量、静音、勿扰模式和「打印成功」通知类别设置影响。关闭提醒后仍会显示常驻打印进度。")
+        }
         if(!notifications || channelBlocked){
-            TextButton(onClick={
-                val system=Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,pkg)
-                when{
-                    channelBlocked -> launch(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE,pkg).putExtra(Settings.EXTRA_CHANNEL_ID,"printer"),system,details)
-                    Build.VERSION.SDK_INT>=33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED &&
-                        !activity.getPreferences(Context.MODE_PRIVATE).getBoolean("asked_notifications",false) -> {
-                        activity.getPreferences(Context.MODE_PRIVATE).edit().putBoolean("asked_notifications",true).apply()
-                        permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                    else -> launch(system,details)
-                }
-            }){Txt("开启打印状态通知",15,Blue)}
+            TextButton(onClick={enableNotifications("printer")}){
+                Txt(if(notifications)"开启打印状态通知" else "允许工作台发送通知",15,Blue)
+            }
+        }
+        if(cfg.printSuccessAlert && notifications && alertChannel!=null &&
+            (alertChannel.importance<NotificationManager.IMPORTANCE_DEFAULT || alertChannel.sound==null)){
+            TextButton(onClick={enableNotifications(SUCCESS_CHANNEL)}){
+                Txt(if(alertChannel.importance==NotificationManager.IMPORTANCE_NONE)"开启打印成功通知" else "设置打印成功通知声音",15,Blue)
+            }
         }
         if(!allowed)TextButton(onClick={launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),details)}){
             Txt("允许工作台不受电池优化限制",15,Blue)

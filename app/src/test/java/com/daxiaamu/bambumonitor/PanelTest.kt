@@ -8,6 +8,196 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PanelTest {
+    private fun Report.amsUpdate(vararg units:JSONObject)=merge(json("ams" to json("ams" to JSONArray(units.toList()))))
+
+    @Test fun dryerIdentityAndDeltas(){
+        val r=Report().amsUpdate(json("id" to 0,"info" to "01","dry_time" to 25),
+            json("id" to "1","info" to "0xFFFFFFFF00400023","dry_time" to 123,
+                "dry_setting" to json("dry_temperature" to 55,"dry_duration" to 4,"dry_filament" to "PETG")),
+            json("id" to 128,"info" to "24"),json("info" to "03"))
+        assertEquals(setOf(1),r.dryers.keys)
+        val b=r.dryers.getValue(1)
+        assertEquals("升温中 2h 3m",b.label)
+        assertEquals(55,b.target)
+        assertEquals(4,b.hours)
+        assertEquals("PETG",b.material)
+        val next=r.amsUpdate(json("id" to 1,"info" to "00800023"))
+            .amsUpdate(json("id" to 1,"dry_time" to 59))
+        assertEquals("除湿中 59m",next.dryers[1]?.label)
+        assertEquals(55,next.dryers[1]?.target)
+        assertEquals("冷却中",next.amsUpdate(json("id" to 1,"info" to "33")).dryers[1]?.label)
+        val off=next.amsUpdate(json("id" to 1,"info" to "03")).dryers.getValue(1)
+        assertTrue(off.idle)
+        assertNull(off.target)
+        for(info in listOf("01","02","04","invalid3",""))assertTrue(r.amsUpdate(json("id" to 1,"info" to info)).dryers.isEmpty())
+        assertTrue(r.merge(json("ams" to json("ams_exist_bits" to "01"))).dryers.isEmpty())
+        assertTrue(r.amsUpdate().dryers.isEmpty())
+    }
+
+    @Test fun dryerCommandsUseUnitAddressAndRespectInterlocks(){
+        val r=Report(state="IDLE",tray=0,amsState=0,slots=listOf(Spool(4,"PLA","AAAAAA")))
+            .amsUpdate(json("id" to "1","info" to "03","dry_sf_reason" to JSONArray()))
+        val start=Manual.Dry(1,55,6,true)
+        val stop=Manual.Dry(1)
+        assertNull(start.blocked(r))
+        assertNotNull(stop.blocked(r))
+        assertNotNull(Manual.Dry(0,45,1).blocked(r))
+        assertNotNull(start.blocked(r.copy(tray=4)))
+        assertNotNull(start.blocked(r.copy(amsState=256)))
+        assertNotNull(start.blocked(r.copy(error=123)))
+        assertNotNull(start.blocked(r.copy(tray=null)))
+        for(code in (0..10)+99){
+            val busy=r.amsUpdate(json("id" to 1,"dry_sf_reason" to JSONArray().put(code)))
+            assertNotNull(start.blocked(busy))
+            assertTrue(runCatching{start.packet(busy,"100")}.isFailure)
+        }
+        val p=JSONObject(start.packet(r,"101")).getJSONObject("print")
+        assertEquals("ams_filament_drying",p.getString("command"))
+        assertEquals("101",p.getString("sequence_id"))
+        assertEquals(1,p.getInt("ams_id"))
+        assertEquals(0,p.getInt("zone_id"))
+        assertEquals(1,p.getInt("mode"))
+        assertEquals(55,p.getInt("temp"))
+        assertEquals(6,p.getInt("duration"))
+        assertEquals("PLA",p.getString("filament"))
+        assertTrue(p.getBoolean("rotate_tray"))
+        assertFalse(p.getBoolean("close_power_conflict"))
+        val active=r.amsUpdate(json("id" to 1,"info" to "23","dry_sf_reason" to JSONArray().put(6)))
+        assertTrue(start.confirmedBy(active.dryers.getValue(1)))
+        assertFalse(stop.confirmedBy(active.dryers.getValue(1)))
+        assertNotNull(start.blocked(active))
+        assertNotNull(active.change(4).blocked(active))
+        val end=JSONObject(stop.packet(active.copy(state="RUNNING",amsState=256),"102")).getJSONObject("print")
+        assertFalse(end.has("zone_id"))
+        assertEquals(1,end.getInt("ams_id"))
+        for(key in listOf("temp","mode","duration","cooling_temp","humidity"))assertEquals(0,end.getInt(key))
+        assertFalse(end.getBoolean("rotate_tray"))
+        for(info in listOf("33","43","53","63","73","F3")){
+            val other=active.amsUpdate(json("id" to 1,"info" to info))
+            assertNotNull(start.blocked(other))
+            assertNotNull(stop.blocked(other))
+        }
+    }
+
+    @Test fun dryerLimitsAndReadOnlyFirmware(){
+        for((t,h) in listOf(44 to 1,66 to 1,45 to 0,65 to 73,0 to 1))
+            assertTrue(runCatching{Manual.Dry(0,t,h)}.isFailure)
+        assertTrue(runCatching{Manual.Dry(128,45,4)}.isFailure)
+        val old=Report(state="IDLE",tray=255,amsState=0).amsUpdate(json("id" to 0,"info" to "03","dry_time" to 0))
+        assertNotNull(Manual.Dry(0,45,4).blocked(old))
+        val active=old.amsUpdate(json("id" to 0,"dry_time" to 50))
+        assertEquals("烘干中 50m",active.dryers.getValue(0).label)
+        assertNotNull(Manual.Dry(0).blocked(active))
+    }
+    @Test fun slicerPauseSurvivesDeltasAndClearsWhenResumed(){
+        val run=Report(state="RUNNING",taskId="a",layer=22,progress=50)
+        for(code in listOf(0x03008013L,"50364435","0x03008013","03008013")){
+            val paused=run.merge(json("gcode_state" to "PAUSE")).merge(json("print_error" to code))
+            assertTrue(paused.layerPause)
+            assertTrue(paused.printing)
+            assertFalse(paused.hasPrintFault)
+            assertEquals("已到暂停层",paused.status)
+            assertEquals("已到暂停层 · 50%",Link(paused,online=true).printNotice().text)
+            assertNotNull(Manual.Home.blocked(paused))
+            val delta=paused.merge(json("nozzle_temper" to 203.5))
+            assertTrue(delta.sameLayerPause(paused))
+            assertFalse(delta.sameLayerPause(paused.copy(layer=23)))
+            assertFalse(delta.sameLayerPause(paused.copy(connectionId=2)))
+            assertFalse(delta.sameLayerPause(paused.copy(taskId="b")))
+            val resumed=delta.merge(json("gcode_state" to "RUNNING"))
+            assertFalse(resumed.hasPrintFault)
+            assertFalse(resumed.layerPause)
+            assertFalse(resumed.merge(json("gcode_state" to "PAUSE")).layerPause)
+            assertFalse(paused.merge(json("subtask_id" to "b")).layerPause)
+        }
+        val early=run.merge(json("print_error" to 0x03008013))
+        assertFalse(early.layerPause)
+        assertFalse(early.hasPrintFault)
+        assertTrue(early.merge(json("gcode_state" to "PAUSE")).layerPause)
+    }
+
+    @Test fun layerPauseStageNeverMasksARealFailure(){
+        val paused=Report(state="RUNNING").merge(json("stg_cur" to 30)).merge(json("gcode_state" to "PAUSE"))
+        assertTrue(paused.layerPause)
+        val resumed=paused.merge(json("gcode_state" to "RUNNING"))
+        assertFalse(resumed.merge(json("gcode_state" to "PAUSE")).layerPause)
+        for(stage in listOf(0,5,6,16,255)){
+            val other=paused.merge(json("stg_cur" to stage))
+            assertFalse(other.layerPause)
+            assertEquals("已暂停",other.status)
+        }
+        val manual=paused.merge(json("print_error" to 0x03008001,"stg_cur" to 16))
+        assertFalse(manual.hasPrintFault)
+        assertFalse(manual.layerPause)
+        for(code in listOf(0x03008003,0x03008004,0x03008008,0x07008003,0x03008000,0x0300400C)){
+            val fault=paused.merge(json("print_error" to code))
+            assertTrue(fault.hasPrintFault)
+            assertFalse(fault.layerPause)
+            assertFalse(fault.sameLayerPause(paused))
+        }
+        assertTrue(Report(state="FAILED",error=0x03008013).hasPrintFault)
+    }
+
+    private fun haRow(id:String,type:String,unit:String,state:String,label:String=id)=
+        json("entity_id" to id,"state" to state,"attributes" to json("device_class" to type,
+            "unit_of_measurement" to unit,"friendly_name" to label))
+
+    @Test fun haPairsSiblingsAndPreservesSwitchesAndConfig(){
+        val t=haRow("sensor.box_temperature","temperature","°F","77","干燥箱 温度")
+        val h=haRow("sensor.box_humidity","humidity","%","43.2")
+        val catalog=HaCatalog(listOf(h,t,haRow("sensor.battery","battery","%","57"),
+            haRow("sensor.moisture","moisture","%","33"),haRow("light.desk","","","on"),
+            haRow("binary_sensor.temperature","temperature","°C","20")))
+        assertEquals(2,catalog.devices.size)
+        assertEquals("light.desk",catalog.devices.single{!it.isMeter}.id)
+        val d=catalog.devices.single{it.isMeter}
+        assertEquals("干燥箱",d.name)
+        assertEquals("25.0°C   43.2%",catalog.preview(d).compact)
+        assertEquals(d,Config.decode(Config(devices=listOf(d)).encode()).devices.single())
+        assertEquals(d.identity,d.withSensors(d.haTemperature,d.haHumidity).identity)
+        assertNotEquals(d.identity,d.withSensors(d.haTemperature,"").identity)
+        assertTrue(readClimates(listOf(d)){error("unexpected Xiaomi request")}.isEmpty())
+        for(v in listOf(null,false,true)){
+            assertEquals("温湿度计仅读取数据",runCatching{operate(Config(),d,v)}.exceptionOrNull()?.message)
+        }
+    }
+    @Test fun haCustomSensorPairAndIndividualReadings(){
+        val catalog=HaCatalog(listOf(
+            haRow("sensor.box_temp","","℃","21.2"),haRow("sensor.other_humidity","","%","35"),
+            haRow("sensor.battery","","%","99"),haRow("sensor.room_temperature","temperature","K","293.15"),
+            haRow("sensor.unknown","humidity","%","unavailable")))
+        assertEquals(4,catalog.devices.size)
+        val d=catalog.devices.single{it.id=="sensor.box_temp"}
+        assertEquals(21.2,catalog.preview(d).temperature!!,1e-6)
+        assertNull(catalog.preview(d).humidity)
+        assertEquals("21.2°C",catalog.preview(d).compact)
+        assertTrue(catalog.preview(d).issue.isBlank())
+        val custom=d.withSensors(d.id,"sensor.other_humidity")
+        assertEquals("21.2°C   35%",catalog.preview(custom).compact)
+        assertEquals("20.0",catalog.preview(d.withSensors("sensor.room_temperature","")).tempText)
+        assertFalse(catalog.preview(d.withSensors("","sensor.unknown")).available)
+        assertEquals("35%",catalog.preview(d.withSensors("","sensor.other_humidity")).compact)
+        assertFalse(d.withSensors("","").isMeter)
+    }
+    @Test fun haInvalidOrMissingSensorDoesNotHideOtherMeasurement(){
+        val t=haRow("sensor.box_temperature","temperature","°C","0")
+        val h=haRow("sensor.box_humidity","humidity","%","101")
+        val catalog=HaCatalog(listOf(t,h))
+        val d=catalog.devices.single()
+        val c=catalog.preview(d)
+        assertEquals("0.0",c.tempText)
+        assertNull(c.humidity)
+        assertTrue(c.issue.contains("湿度"))
+        val partial=readHaClimate(d){if(it==d.haHumidity)throw DeviceError("未连接") else t}
+        assertTrue(partial.available && partial.issue.contains("未连接"))
+        for(raw in listOf("NaN","Infinity","unknown","unavailable","")){
+            t.put("state",raw)
+            assertFalse(catalog.preview(d).available)
+        }
+        assertFalse(readHaClimate(d){haRow(it,"battery","%","22")}.available)
+        assertFalse(readHaClimate(d){haRow("sensor.wrong","temperature","°C","22")}.available)
+        assertTrue(runCatching{readHaClimate(d.withSensors("sensor.a/../../","")){error("invalid request")}}.exceptionOrNull() is DeviceError)
+    }
     @Test fun deviceOrderSurvivesReloadWithDuplicateNamesAndMixedRoutes(){
         val devices=listOf(Device(name="灯",route=Route.HA,id="light.1",rule=Rule.PERSON),
             Device(name="灯",route=Route.LAN,id="local"),
@@ -34,6 +224,7 @@ class PanelTest {
         val a=Device(route=Route.MI,id="a",model="miaomiaoce.sensor_ht.t2")
         val b=Device(route=Route.MI,id="b",model="kongke.sensor_ht.humi")
         val c=Device(route=Route.MI,id="c",model="miaomiaoce.sensor_ht.t6")
+        val started=System.currentTimeMillis()
         val readings=readClimates(listOf(a,b,c,Device(route=Route.MI,id="light"))){req->
             assertEquals(1,req.getInt("datasource"))
             val params=req.getJSONArray("params").objects()
@@ -47,7 +238,23 @@ class PanelTest {
         assertEquals("-5.2°C   0%",readings[a.key]?.compact)
         assertEquals("22.5°C   100%",readings[b.key]?.compact)
         assertEquals("21.0°C   46.5%",readings[c.key]?.compact)
-        assertEquals(1700000000000L,readings[c.key]?.reported)
+        val sample=readings.getValue(c.key)
+        assertTrue(sample.readAt in started..System.currentTimeMillis())
+        assertTrue(sample.timeLabel.matches(Regex("更新于 [0-9]{2}:[0-9]{2}")))
+    }
+    @Test fun meterTimeOnlyAdvancesOnSuccessfulPanelReads(){
+        val at=java.time.LocalDate.now().atTime(9,5).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val first=Reading().afterClimateRead(Climate(22.5,45.0,readAt=at))
+        assertEquals("更新于 09:05",first.climate?.timeLabel)
+        val unavailable=Climate(issue="暂无数据")
+        assertEquals("",unavailable.timeLabel)
+        assertNull(Reading().afterClimateRead(unavailable).climate)
+        val failed=first.afterClimateRead(unavailable).afterClimateRead(null,"超时")
+        assertTrue(failed.unconfirmed)
+        assertSame(first.climate,failed.climate)
+        val recovered=failed.afterClimateRead(first.climate!!.copy(readAt=at+60_000))
+        assertFalse(recovered.unconfirmed)
+        assertEquals("更新于 09:06",recovered.climate?.timeLabel)
     }
     @Test fun missingValuesAreNotZeroAndOneBadDeviceDoesNotHideOthers(){
         val ds=(0..9).map{Device(route=Route.MI,id=it.toString(),model="lumi.weather.v1")}
@@ -295,6 +502,57 @@ class PanelTest {
         assertEquals(preview.issue,raw.status)
     }
 
+    @Test fun successfulPrintAlertsOnlyOnNewCompletion(){
+        var previous=Report()
+        var alerts=0
+        fun receive(state:String,code:Long=0){
+            val next=previous.merge(json("gcode_state" to state,"print_error" to code))
+            if(next.finishedAfter(previous))alerts++
+            previous=next
+        }
+        receive("FINISH")
+        receive("FINISH")
+        receive("PREPARE")
+        receive("RUNNING")
+        receive("PAUSE",0x03008013)
+        receive("RUNNING")
+        assertEquals(0,alerts)
+        receive("FINISH")
+        receive("FINISH")
+        assertFalse(previous.merge(json("bed_temper" to 42)).finishedAfter(previous))
+        assertEquals(1,alerts)
+        previous=Report()
+        receive("FINISH")
+        for(state in listOf("IDLE","FAILED","CANCELLED","CANCELED")){
+            receive("RUNNING")
+            receive(state)
+            receive("FINISH")
+        }
+        receive("RUNNING")
+        receive("FINISH",0x0300400C)
+        receive("RUNNING")
+        receive("FINISH",0x03008003)
+        assertEquals(1,alerts)
+        receive("RUNNING")
+        receive("FINISH")
+        assertEquals(2,alerts)
+    }
+    @Test fun completionRejectsChangedTasksAndConnections(){
+        val previous=Report(state="RUNNING",taskId="42",connectionId=6)
+        val done=previous.copy(state="FINISH")
+        assertTrue(done.finishedAfter(previous))
+        assertTrue(done.copy(taskId="0").finishedAfter(previous))
+        assertFalse(done.copy(taskId="43").finishedAfter(previous))
+        assertFalse(done.copy(connectionId=8).finishedAfter(previous))
+        assertFalse(previous.copy(progress=100).finishedAfter(previous))
+    }
+    @Test fun printSuccessPreferenceSurvivesRestart(){
+        assertTrue(Config.decode("{}").printSuccessAlert)
+        for(on in listOf(false,true)){
+            val cfg=Config(detect=true,screenDelay=ScreenDelay.ONE_MINUTE,printSuccessAlert=on)
+            assertEquals(cfg,Config.decode(cfg.encode()))
+        }
+    }
     @Test fun ongoingPrinterNotification(){
         val running=Link(Report("RUNNING","private.3mf",68,48),online=true)
         assertEquals("打印中 · 68% · 剩余 48 分钟",running.printNotice().text)

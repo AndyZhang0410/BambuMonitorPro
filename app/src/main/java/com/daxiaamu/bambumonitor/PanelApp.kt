@@ -47,6 +47,9 @@ data class Reading(val on:Boolean?=null,val busy:Boolean=false,val note:String="
                    val pending:Boolean?=null,val unconfirmed:Boolean=false,val climate:Climate?=null) {
     val displayed get()=pending ?: on
     val canToggle get()=on!=null && !busy && !unconfirmed
+    internal fun afterClimateRead(value:Climate?,error:String?=null):Reading =
+        if(value!=null && value.available) Reading(note="",climate=value)
+        else Reading(note=error ?: value?.issue?.ifBlank{null} ?: "暂无数据",climate=climate,unconfirmed=true)
     internal fun begin(target:Boolean?):Reading? {
         if(busy || target!=null && unconfirmed)return null
         return copy(busy=true,pending=target,note="")
@@ -195,22 +198,25 @@ class PanelApp:Application() {
         if(pending.isEmpty())return
         val before=readings.value
         readings.value=before+pending.keys.associate{it.key to (before[it.key]?:Reading()).copy(busy=true)}
-        scope.launch {
-            val result=runCatching{withContext(Dispatchers.IO){Xiaomi(cfg.mi).climates(pending.keys.toList())}}
+        val ha=pending.keys.filter{it.route==Route.HA}
+        val cloud=pending.keys.filter{it.route==Route.MI}
+        fun refresh(group:List<Device>,read:()->Map<String,Climate>)=scope.launch {
+            val result=try { Result.success(withContext(Dispatchers.IO){read()}) }
+                catch(e:CancellationException){throw e}
+                catch(e:Exception){Result.failure(e)}
             val next=readings.value.toMutableMap()
-            for((device,routine) in pending){
+            for(device in group){
+                val routine=pending.getValue(device)
                 val key=device.key
                 if(routines[key]!==routine)continue
                 routine.nextRead=now()+60_000
                 val value=result.getOrNull()?.get(key)
-                next[key]=when{
-                    value!=null && value.available -> Reading(note="",climate=value)
-                    else -> Reading(note=result.exceptionOrNull()?.explain() ?: value?.issue ?: "暂无上报",
-                        climate=before[key]?.climate,unconfirmed=true)
-                }
+                next[key]=(before[key] ?: Reading()).afterClimateRead(value,result.exceptionOrNull()?.explain())
             }
             readings.value=next
         }
+        if(cloud.isNotEmpty())refresh(cloud){Xiaomi(cfg.mi).climates(cloud)}
+        for(d in ha)refresh(listOf(d)){mapOf(d.key to Home.climate(cfg,d))}
     }
     fun sync(d:Device,value:Boolean?=null,automatic:Boolean=false) {
         val cfg=config.value

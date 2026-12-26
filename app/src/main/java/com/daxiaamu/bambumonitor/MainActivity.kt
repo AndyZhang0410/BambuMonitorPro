@@ -30,6 +30,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -124,7 +126,7 @@ internal const val FULL_PRINTER=7
             }
             app.notice("演示 · ${action.label}")
         }else app.scope.launch{
-            try{app.bambu.operate(action,report);if(action !is Manual.Fan)app.notice("已发送 · ${action.labelFor(report.kind)}")}
+            try{app.bambu.operate(action,report);if(action !is Manual.Fan && action !is Manual.Dry)app.notice("已发送 · ${action.labelFor(report.kind)}")}
             catch(e:Exception){app.notice(if(e is DeviceError)e.detail else "发送异常，请核对设备状态，勿重复操作")}
         }
     }
@@ -198,6 +200,57 @@ internal const val FULL_PRINTER=7
             }
         }
     }
+    }
+    LayerPausePrompt(app,link,foreground && !black && !demo)
+}
+
+@Composable private fun LayerPausePrompt(app:PanelApp,link:Link,visible:Boolean){
+    val r=link.report
+    if(!r.layerPause)return
+    // Keep dismissal across screen sleep, tab switches and telemetry refreshes.
+    var dismissed by rememberSaveable(r.connectionId,r.taskId,r.layer){mutableStateOf(false)}
+    if(dismissed || !visible || !link.online)return
+    var sending by remember(r.connectionId,r.taskId,r.layer){mutableStateOf(false)}
+    var problem by remember(r.connectionId,r.taskId,r.layer){mutableStateOf("")}
+    val scope=rememberCoroutineScope()
+    val later={dismissed=true}
+    Dialog(onDismissRequest=later,properties=DialogProperties(usePlatformDefaultWidth=false)){
+        Column(Modifier.padding(16.dp).widthIn(max=426.dp).fillMaxWidth()
+            .background(SurfaceColor,PanelCardShape).verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement=Arrangement.spacedBy(14.dp)){
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                Box(Modifier.size(38.dp).background(Amber.copy(alpha=.14f),RoundedCornerShape(10.dp)),
+                    contentAlignment=Alignment.Center){Glyph(Icons.Rounded.Pause,Amber,26)}
+                Txt("已到暂停层",20,White,true,Modifier.weight(1f))
+                r.layer?.takeIf{it>0}?.let{Txt("第 ${it} 层",17,Amber)}
+            }
+            Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
+                if(r.name.isNotBlank())Txt(r.name,16,White,modifier=Modifier.basicMarquee())
+                Txt("已按切片设置暂停，操作完成后请继续打印。",16,Muted,lines=3)
+                if(problem.isNotBlank())Txt(problem,14,Amber,lines=2)
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                Action("稍后处理",Icons.Rounded.Schedule,Modifier.weight(1f),White,click=later)
+                Action(if(sending)"等待确认" else "继续打印",Icons.Rounded.PlayArrow,Modifier.weight(1.15f),
+                    enabled=!sending,filled=true){
+                    if(!sending){
+                        sending=true
+                        problem=""
+                        scope.launch{
+                            try{
+                                app.bambu.send("resume","",expectedPause=r)
+                                // The dialog leaves composition when the printer confirms a state change.
+                                delay(10_000)
+                                problem="尚未收到恢复确认，请核对打印机状态。"
+                            }catch(e:kotlinx.coroutines.CancellationException){throw e}
+                            catch(e:Exception){problem="未能继续打印，请检查连接和打印机状态。"}
+                            finally{sending=false}
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

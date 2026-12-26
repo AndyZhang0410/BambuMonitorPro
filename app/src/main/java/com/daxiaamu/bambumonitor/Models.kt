@@ -48,11 +48,17 @@ enum class Rule(val label:String) { MANUAL("手动"), PERSON("人体联动"), AM
 data class Device(
     val key:String=UUID.randomUUID().toString(), val name:String="", val route:Route=Route.LAN,
     val id:String="", val model:String="", val token:String="", val si:Int=2, val pi:Int=1,
-    val rule:Rule=Rule.MANUAL, val materials:String="", val delayMin:Int=0
+    val rule:Rule=Rule.MANUAL, val materials:String="", val delayMin:Int=0,
+    val haTemperature:String="",val haHumidity:String=""
 ) {
     internal val meter get()=if(route==Route.MI)hygrometers[model.lowercase()] else null
-    val isMeter get()=route==Route.MI && (meter!=null || model.contains(".sensor_ht.",true))
+    val isMeter get()=when(route){
+        Route.MI -> meter!=null || model.contains(".sensor_ht.",true)
+        Route.HA -> haTemperature.isNotEmpty() || haHumidity.isNotEmpty()
+        Route.LAN -> false
+    }
     val identity get() = "$route/$id/" + when{
+        route==Route.HA && isMeter -> "climate/$haTemperature/$haHumidity"
         isMeter -> "climate"
         route==Route.HA -> ""
         else -> "$si/$pi"
@@ -60,7 +66,8 @@ data class Device(
     val types get() = materials.uppercase().split(',', '，','、','\n').map { it.trim() }.filter { it.isNotEmpty() }
     // Keep the legacy key so upgrades and rollbacks preserve existing lamp rules.
     fun encode() = json("key" to key,"name" to name,"route" to route.name,"id" to id,"model" to model,
-        "token" to token,"si" to si,"pi" to pi,"rule" to (if(rule==Rule.PERSON) "FACE" else rule.name),"types" to materials,"delay" to delayMin)
+        "token" to token,"si" to si,"pi" to pi,"rule" to (if(rule==Rule.PERSON) "FACE" else rule.name),"types" to materials,"delay" to delayMin,
+        "haTemperature" to haTemperature.ifEmpty{null},"haHumidity" to haHumidity.ifEmpty{null})
 }
 enum class ScreenDelay(val seconds:Int,val label:String) {
     FIVE_SECONDS(5,"5 秒"), THIRTY_SECONDS(30,"30 秒"),
@@ -74,20 +81,21 @@ enum class ScreenDelay(val seconds:Int,val label:String) {
 
 data class Config(val printer:Printer=Printer(), val devices:List<Device> = emptyList(),
     val detect:Boolean=false,val lock:Boolean=false,val mi:String="",val haUrl:String="",val haToken:String="",
-    val screenDelay:ScreenDelay=ScreenDelay.THIRTY_SECONDS) {
+    val screenDelay:ScreenDelay=ScreenDelay.THIRTY_SECONDS,val printSuccessAlert:Boolean=true) {
     fun encode() = json("ip" to printer.ip,"sn" to printer.serial,"code" to printer.code,
         "devices" to JSONArray(devices.map { it.encode() }),"detect" to detect,"lock" to lock,
         "mi" to mi,"ha" to haUrl,"token" to haToken,
-        "screen_delay" to screenDelay.seconds).toString()
+        "screen_delay" to screenDelay.seconds,"print_success_alert" to printSuccessAlert).toString()
     companion object {
         fun decode(s:String) = JSONObject(s).run {
             Config(Printer(optString("ip"),optString("sn"),optString("code")),
                 optJSONArray("devices").objects().map { d -> d.run {
                     Device(getString("key"),getString("name"),Route.valueOf(getString("route")),getString("id"),
                         optString("model"),optString("token"),optInt("si",2),optInt("pi",1),
-                        when(val rule=getString("rule")){ "FACE" -> Rule.PERSON; else -> Rule.valueOf(rule) },optString("types"),optInt("delay"))
+                        when(val rule=getString("rule")){ "FACE" -> Rule.PERSON; else -> Rule.valueOf(rule) },optString("types"),optInt("delay"),
+                        optString("haTemperature"),optString("haHumidity"))
                 } },optBoolean("detect"),optBoolean("lock"),optString("mi"),optString("ha"),optString("token"),
-                ScreenDelay.fromSeconds(optInt("screen_delay")))
+                ScreenDelay.fromSeconds(optInt("screen_delay")),optBoolean("print_success_alert",true))
         }
     }
 }
@@ -114,6 +122,20 @@ data class AmsHumidity(val percent:Int?=null,val level:Int?=null){
     }
 }
 
+// These print_error values describe a pause, not a machine fault.
+private const val SLICER_PAUSE=0x03008013L
+private const val USER_PAUSE=0x03008001L
+private const val SLICER_PAUSE_STAGE=30
+
+private fun JSONObject.printError(previous:Long):Long {
+    val raw=optString("print_error").trim()
+    return when{
+        raw.startsWith("0x",true) -> raw.drop(2).toLongOrNull(16)
+        raw.length==8 && raw.startsWith("0") -> raw.toLongOrNull(16)
+        else -> raw.toLongOrNull()
+    } ?: previous
+}
+
 data class Report(
     val state:String="",val name:String="",val progress:Int?=null,val left:Int?=null,
     val layer:Int?=null,val layers:Int?=null,val nozzle:Double?=null,val nozzleTarget:Int?=null,
@@ -126,9 +148,11 @@ data class Report(
     val editWeight:Boolean=false,val editRfid:Boolean=false,val mapping:List<Int> = emptyList(),
     val usageNote:String="",val homeFlag:Long?=null,
     val chamberTemp:Double?=null,val amsTemps:Map<Int,Double> = emptyMap(),
-    val kind:PrinterKind?=null,val rack:Rack?=null,val connectionId:Int=0
+    val kind:PrinterKind?=null,val rack:Rack?=null,val connectionId:Int=0,
+    val printStage:Int?=null,
+    val dryers:Map<Int,AmsDryer> = emptyMap()
 ) {
-    val amsUnits get()=(listOfNotNull(rack?.unit)+slots.mapNotNull{slotUnit(it.number)}+amsHumidity.keys+amsTemps.keys).distinct().ifEmpty{listOf(0)}
+    val amsUnits get()=(listOfNotNull(rack?.unit)+slots.mapNotNull{slotUnit(it.number)}+amsHumidity.keys+amsTemps.keys+dryers.keys).distinct().ifEmpty{listOf(0)}
     val activeAms get()=tray?.let(::slotUnit) ?: amsUnits.first()
     val current get() = slots.find { it.number==tray }?.type?.trim()?.takeIf { it.isNotBlank() }
     val printing get() = state in setOf("RUNNING","PAUSE","PREPARE")
@@ -136,9 +160,15 @@ data class Report(
     val stopped get()=state=="FAILED" || state=="CANCELED" || state=="CANCELLED"
     val cancelledTask get()=stopped && error==0x0300400CL
     val failedUnload get()=state=="FAILED" && error==0x07008003L
-    val hasPrintFault get()=error!=0L && !cancelledTask
+    val layerPause get()=state=="PAUSE" && (error==SLICER_PAUSE ||
+        (error==0L && printStage==SLICER_PAUSE_STAGE))
+    private val pauseCode get()=error==SLICER_PAUSE || error==USER_PAUSE
+    val hasPrintFault get()=error!=0L && !cancelledTask && !(pauseCode && (state=="PAUSE" || state=="RUNNING"))
+    internal fun sameLayerPause(other:Report)=layerPause && other.layerPause &&
+        connectionId==other.connectionId && taskId==other.taskId && name==other.name &&
+        gcodeFile==other.gcodeFile && plateIndex==other.plateIndex && layer==other.layer
     val status get() = when(state) {
-        "RUNNING" -> "打印中"; "PAUSE" -> "已暂停"; "PREPARE" -> "准备中"
+        "RUNNING" -> "打印中"; "PAUSE" -> if(layerPause)"已到暂停层" else "已暂停"; "PREPARE" -> "准备中"
         "IDLE" -> "空闲"; "FINISH" -> "已完成"; "FAILED" -> if(cancelledTask)"已取消" else "打印失败"
         "CANCELED","CANCELLED" -> "已取消"
         "" -> "等待状态"; else -> state
@@ -163,9 +193,14 @@ data class Report(
         val layout=units.objects().firstNotNullOfOrNull{Rack.forUnit(it.optInt("id",-1))} ?: rack
         val humidity=amsHumidity.toMutableMap()
         val temperatures=amsTemps.toMutableMap()
-        if(units?.length()==0){spools.clear();humidity.clear();temperatures.clear()}
+        val drying=dryers.toMutableMap()
+        if(units?.length()==0){spools.clear();humidity.clear();temperatures.clear();drying.clear()}
         units.objects().forEach { unit ->
             val unitId=unit.optInt("id",if(unit.has("id"))-1 else 0)
+            if(unitId in 0..3 && unit.optString("id").toIntOrNull()==unitId){
+                val dryer=unit.readDryer(drying[unitId])
+                if(dryer==null)drying.remove(unitId) else drying[unitId]=dryer
+            }
             val trays=unit.optJSONArray("tray")
             if(unitId !in 0..254 || (unitId !in 0..3 && unitId !in 128..135 && Rack.forUnit(unitId)==null &&
                 trays==null && spools.keys.none{slotUnit(it)==unitId}))return@forEach
@@ -216,12 +251,17 @@ data class Report(
             fun removed(id:Int)=id in 0..3 && mask and (1L shl id)==0L
             humidity.keys.removeAll(::removed)
             temperatures.keys.removeAll(::removed)
+            drying.keys.removeAll(::removed)
             spools.keys.removeAll{removed(slotUnit(it) ?: -1)}
         }
         val next=p.optString("gcode_state",state)
         val id=p.optString("subtask_id").takeUnless{it=="" || it=="0"} ?: p.optString("task_id")
         val fresh=(!printing && state.isNotEmpty() && next in setOf("PREPARE","RUNNING","PAUSE")) ||
             (id.isNotEmpty() && id!="0" && taskId.isNotEmpty() && taskId!="0" && taskId!=id)
+        // PAUSE, stg_cur and print_error may arrive in separate MQTT deltas.
+        val leftPause=state=="PAUSE" && next!="PAUSE"
+        val nextError=p.printError(if((fresh || leftPause) && pauseCode)0L else error)
+        val stage=int("stg_cur",if(fresh || leftPause)null else printStage)
         val maps=p.optJSONArray("ams_mapping") ?: a?.optJSONArray("ams_mapping")
         val packed=p.optJSONArray("mapping")
         val ids=when{
@@ -248,7 +288,7 @@ data class Report(
             temp("bed_temper",bed),int("bed_target_temper",bedTarget),
             p.chamberLight() ?: light,int("spd_lvl",speed),
             spools.values.sortedBy{it.number},reportedTray(p,a,layout,spools.values),
-            p.optLong("print_error",error),p.optString("wifi_signal",wifi),
+            nextError,p.optString("wifi_signal",wifi),
             if(p.has("home_flag"))flag?.toInt()?.and(7) else homeBits,
             int("ams_status",amsState),
             if(a?.has("tray_exist_bits")==true)a.optString("tray_exist_bits").removePrefix("0x").toLongOrNull(16)?.toInt() else trayMask,
@@ -256,7 +296,7 @@ data class Report(
             id.ifBlank{if(fresh)"" else taskId},amsHumidity=humidity,
             editWeight=feature("support_filament_remain_edit",editWeight),
             editRfid=feature("support_filament_remain_edit_rfid",editRfid),mapping=ids,homeFlag=flag,
-            chamberTemp=chamber,amsTemps=temperatures,kind=kind,rack=layout,connectionId=connectionId)
+            chamberTemp=chamber,amsTemps=temperatures,kind=kind,rack=layout,connectionId=connectionId,printStage=stage,dryers=drying)
     }
 }
 

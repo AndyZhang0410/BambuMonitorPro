@@ -57,10 +57,14 @@ internal fun icon(d:Device)=when {
 @Composable private fun ClimateValues(value:Climate?,stale:Boolean=false){
     Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(6.dp)){
-        Glyph(Icons.Rounded.Thermostat,if(stale)Muted else Amber,20,"温度")
-        Txt((value?.tempText ?: "—")+"°C",19,if(stale)Muted else White,false,Modifier.weight(1.15f).basicMarquee())
-        Glyph(Icons.Rounded.WaterDrop,if(stale)Muted else Blue,19,"湿度")
-        Txt((value?.rhText ?: "—")+"%",19,if(stale)Muted else White,false,Modifier.weight(1f).basicMarquee())
+        if(value?.showTemperature!=false){
+            Glyph(Icons.Rounded.Thermostat,if(stale)Muted else Amber,20,"温度")
+            Txt((value?.tempText ?: "—")+"°C",19,if(stale)Muted else White,false,Modifier.weight(1.15f).basicMarquee())
+        }
+        if(value?.showHumidity!=false){
+            Glyph(Icons.Rounded.WaterDrop,if(stale)Muted else Blue,19,"湿度")
+            Txt((value?.rhText ?: "—")+"%",19,if(stale)Muted else White,false,Modifier.weight(1f).basicMarquee())
+        }
     }
 }
 
@@ -84,37 +88,107 @@ internal fun icon(d:Device)=when {
     }
 }
 
-@Composable private fun MeterEditor(app:PanelApp,d:Device,close:()->Unit){
+@Composable private fun HaSensorPicker(cfg:Config,temperature:Boolean,close:()->Unit,select:(String)->Unit){
+    var search by remember{mutableStateOf("")}
+    var options by remember{mutableStateOf<List<HaSensor>?>(null)}
+    var issue by remember{mutableStateOf("")}
+    var run by remember{mutableIntStateOf(0)}
+    LaunchedEffect(run,cfg.haUrl,cfg.haToken){
+        issue=""
+        try{
+            val type=if(temperature)"temperature" else "humidity"
+            options=withContext(Dispatchers.IO){Home.catalog(cfg).sensors.filter{it.type==type}}
+        }catch(e:CancellationException){throw e}
+        catch(e:Exception){issue=e.explain()}
+    }
+    Sheet(if(temperature)"选择温度实体" else "选择湿度实体",close,header={
+        TextButton(onClick={select("")}){Txt("不显示",15,Blue)}
+    }){
+        Field("搜索名称或实体 ID",search){search=it}
+        val matches=options?.filter{it.id.contains(search,true) || it.name.contains(search,true)}
+        when{
+            issue.isNotEmpty() -> {
+                Hint(issue)
+                Action("重试",Icons.Rounded.Refresh){run++}
+            }
+            matches==null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            matches.isEmpty() -> Hint("未找到匹配的实体")
+            else -> LazyColumn(Modifier.fillMaxWidth().heightIn(max=210.dp)){
+                items(matches,key={it.id}){item->
+                    Column(Modifier.fillMaxWidth().clickable{select(item.id)}.padding(vertical=8.dp)){
+                        Txt(item.name,16,White,modifier=Modifier.basicMarquee())
+                        Txt(item.id,14,Muted,modifier=Modifier.basicMarquee())
+                    }
+                    PanelDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun RowScope.EntityButton(label:String,id:String,select:()->Unit){
+    Column(Modifier.weight(1f).clip(PanelCardShape).background(Color.Black.copy(alpha=.25f))
+        .clickable(onClick=select).padding(horizontal=12.dp,vertical=6.dp)){
+        Row(verticalAlignment=Alignment.CenterVertically){
+            Txt(label,14,Muted,modifier=Modifier.weight(1f))
+            Glyph(Icons.Rounded.ExpandMore,Blue,18,"选择"+label)
+        }
+        Txt(id.ifBlank{"未选择"},15,if(id.isBlank())Muted else White,modifier=Modifier.basicMarquee())
+    }
+}
+
+@Composable private fun MeterEditor(app:PanelApp,original:Device,close:()->Unit){
     val cfg by app.config.collectAsState()
+    val ha=original.route==Route.HA
+    var d by remember(original){mutableStateOf(original)}
+    var pickTemperature by remember(original){mutableStateOf<Boolean?>(null)}
     val existing=cfg.devices.any{it.key==d.key}
     val duplicate=cfg.devices.any{it.key!=d.key && it.identity==d.identity}
     var name by remember(d.key){mutableStateOf(d.name)}
-    var reading by remember(d.key){mutableStateOf<Climate?>(null)}
+    var reading by remember(d){mutableStateOf<Climate?>(null)}
     var run by remember(d.key){mutableIntStateOf(0)}
-    var busy by remember(d.key){mutableStateOf(true)}
-    LaunchedEffect(run,cfg.mi){
+    var busy by remember(d){mutableStateOf(true)}
+    LaunchedEffect(run,d,cfg.mi,cfg.haUrl,cfg.haToken){
         busy=true
-        reading=try{withContext(Dispatchers.IO){Xiaomi(cfg.mi).climates(listOf(d))[d.key]}}
-        catch(e:CancellationException){throw e}
+        reading=try{withContext(Dispatchers.IO){
+            when{
+                !ha -> Xiaomi(cfg.mi).climates(listOf(d))[d.key]
+                d.isMeter -> Home.climate(cfg,d)
+                else -> null
+            }
+        }}catch(e:CancellationException){throw e}
         catch(e:Exception){Climate(issue=e.explain())}
         busy=false
     }
+    pickTemperature?.let{temp->
+        HaSensorPicker(cfg,temp,{pickTemperature=null}){id->
+            d=if(temp)d.withSensors(id,d.haHumidity) else d.withSensors(d.haTemperature,id)
+            pickTemperature=null
+        }
+        return
+    }
     Sheet("温湿度计",close){
         Field("设备名称",name){name=it}
+        if(ha)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            EntityButton("温度实体",d.haTemperature){pickTemperature=true}
+            EntityButton("湿度实体",d.haHumidity){pickTemperature=false}
+        }
         ClimateValues(reading)
         val c=reading
         val note=when{
+            !d.isMeter -> "请至少选择一个实体"
             busy -> "正在读取温湿度…"
             duplicate -> "该温湿度计已添加"
-            c==null -> "暂无上报"
+            c==null -> "暂无数据"
             c.issue.isNotBlank() -> c.issue
-            else -> c.timeLabel+" · "+d.model
+            else -> c.timeLabel+" · "+if(ha)"Home Assistant" else d.model
         }
         Txt(note,16,if(duplicate || !busy && c?.issue?.isNotBlank()==true)Amber else Muted,lines=2)
+        val valid=if(ha)d.isMeter && cfg.haToken.isNotBlank() else d.meter!=null && cfg.mi.isNotBlank()
         Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
-            Action("刷新",Icons.Rounded.Refresh,Modifier.weight(.7f),enabled=!busy){run++}
+            Action("刷新",Icons.Rounded.Refresh,Modifier.weight(.7f),enabled=!busy && d.isMeter){run++}
             Action(if(existing)"保存" else "添加到工作台",Icons.Rounded.Check,Modifier.weight(1f),
-                enabled=name.isNotBlank() && !duplicate && d.meter!=null && cfg.mi.isNotBlank(),filled=true){
+                enabled=name.isNotBlank() && !duplicate && valid,filled=true){
                 val clean=d.copy(name=name.trim(),rule=Rule.MANUAL,materials="",delayMin=0)
                 val updated=if(existing)cfg.devices.map{if(it.key==d.key)clean else it} else cfg.devices+clean
                 if(app.save(cfg.copy(devices=updated)))close()
@@ -190,7 +264,7 @@ internal fun icon(d:Device)=when {
         Action("局域网直连",Icons.Rounded.Wifi,Modifier.fillMaxWidth()){setAdding(false);edit=Device()}
         Hint("支持本地 MIoT 开关的设备需要 IP 和 Token。")
         Action("Home Assistant",Icons.Rounded.Home,Modifier.fillMaxWidth(),Blue){route=Route.HA}
-        Hint("选择现有的灯、风扇、开关或辅助开关。已有 HA 自动化时请选择手动，避免重复控制。")
+        Hint("选择温湿度计、灯、风扇、开关或辅助开关。已有 HA 自动化时请选择手动，避免重复控制。")
         if(cfg.mi.isNotBlank())TextButton(onClick={remove=Route.MI}){Txt("退出米家账号",14,Red)}
         if(cfg.haUrl.isNotBlank())TextButton(onClick={remove=Route.HA}){Txt("断开 Home Assistant",14,Red)}
     }
@@ -212,6 +286,7 @@ internal fun icon(d:Device)=when {
     var token by remember {mutableStateOf(cfg.haToken)}
     var code by remember {mutableStateOf<ImageBitmap?>(null)}
     var list by remember {mutableStateOf(emptyList<Device>())}
+    var haSamples by remember{mutableStateOf(emptyMap<String,Climate>())}
     var progress by remember {mutableStateOf("")}
     var search by remember {mutableStateOf("")}
     var run by remember {mutableIntStateOf(if(route==Route.MI || token.isNotEmpty()) 1 else 0)}
@@ -239,7 +314,9 @@ internal fun icon(d:Device)=when {
             }else{
                 progress="正在读取 HA 实体…"
                 val c=cfg.copy(haUrl=url,haToken=token)
-                list=withContext(Dispatchers.IO){ Home.devices(c) }
+                val catalog=withContext(Dispatchers.IO){Home.catalog(c)}
+                list=catalog.devices
+                haSamples=list.filter{it.isMeter}.associate{it.key to catalog.preview(it)}
                 if(!app.save(app.config.value.copy(haUrl=url,haToken=token)))list=emptyList()
             }
             progress=if(list.isEmpty())"没有找到可用设备" else "选择需要添加的设备"
@@ -260,21 +337,26 @@ internal fun icon(d:Device)=when {
         if(list.isNotEmpty()){
             val meters=remember(list){list.filter{it.isMeter}}
             var onlyMeters by remember{mutableStateOf(false)}
-            var samples by remember{mutableStateOf(emptyMap<String,Climate>())}
+            var samples by remember{mutableStateOf(haSamples)}
             var refresh by remember{mutableIntStateOf(0)}
             var reading by remember{mutableStateOf(false)}
             LaunchedEffect(onlyMeters,refresh,cfg.mi){
-                if(!onlyMeters)return@LaunchedEffect
+                if(!onlyMeters || !mi && refresh==0)return@LaunchedEffect
                 reading=true
                 try{
-                    samples=withContext(Dispatchers.IO){Xiaomi(cfg.mi).climates(meters)}
+                    samples=withContext(Dispatchers.IO){
+                        if(mi)Xiaomi(cfg.mi).climates(meters) else {
+                            val catalog=Home.catalog(cfg)
+                            meters.associate{it.key to catalog.preview(it)}
+                        }
+                    }
                 }catch(e:CancellationException){throw e}
                 catch(e:Exception){samples=meters.associate{it.key to Climate(issue=e.explain())}}
                 finally{reading=false}
             }
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                Field("搜索设备名称或型号",search,mod=Modifier.weight(1f)){search=it}
+                Field(if(mi)"搜索设备名称或型号" else "搜索名称或实体 ID",search,mod=Modifier.weight(1f)){search=it}
                 if(meters.isNotEmpty()){
                     FilterChip(selected=onlyMeters,onClick={onlyMeters=!onlyMeters},label={Txt("温湿度计 · ${meters.size}",16,if(onlyMeters)Mint else White,true)})
                     if(onlyMeters)IconButton(onClick={refresh++},enabled=!reading){
@@ -289,7 +371,7 @@ internal fun icon(d:Device)=when {
                         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
                         Column(Modifier.weight(1f)){
                             Txt(d.name,15,White,false,Modifier.basicMarquee())
-                            Txt(d.model,13,Muted)
+                            Txt(d.model,13,Muted,modifier=Modifier.basicMarquee())
                         }
                         if(d.isMeter){
                             val c=samples[d.key]

@@ -63,6 +63,27 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
     class Fan(val channel:Int,val percent:Int):Manual("${listOf("部件","辅助","机箱").getOrNull(channel-1)}风扇 $percent%",900){
         init{require(channel in 1..3 && percent in 0..100)}
     }
+    class Dry(val unit:Int,val temp:Int=0,val hours:Int=0,val rotate:Boolean=false):Manual(
+        "${unitName(unit)} 仓 · "+if(temp==0)"停止烘干" else "开始烘干"){
+        val stop get()=temp==0
+        init{
+            require(unit in 0..3)
+            require(if(stop)hours==0 && !rotate else temp in 45..65 && hours in 1..72)
+        }
+        fun confirmedBy(d:AmsDryer)=if(stop)d.stage in 3..4 || d.idle else d.running
+        fun guard(r:Report):String? {
+            val d=r.dryers[unit] ?: return "未识别到 AMS 2 Pro"
+            if(!d.remote)return "未收到远程烘干信息，请在机身上操作"
+            if(stop)return if(d.running)null else "烘干状态已变化"
+            if(!d.idle)return d.status
+            d.restriction?.let{return it}
+            if(r.tray==null || r.amsState==null)return "等待 AMS 状态"
+            if(slotUnit(r.tray)==unit)return "请先退出本仓已装载的耗材"
+            if(r.busyAms || r.hasPrintFault)return "打印机忙碌或报错"
+            // During a print only consider another unit when the firmware explicitly clears it.
+            return if(r.printing && d.reasons?.isEmpty()==true)null else r.manualBlock
+        }
+    }
     class Change(val from:Int?,val to:Int,val type:String,val color:String):Manual(
         if(to==255)"${slotName(from?:255)} 退料" else "${slotName(to)} 进料",15000) {
         init{ require(to==255 || to.hasTrayAddress()) }
@@ -72,11 +93,13 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
         return (if(step>0)"喷头上升" else "喷头下降")+" ${distance(abs(step))} mm"
     }
     val confirmLabel:String get()=when(this){
+        is Dry -> if(stop)"确认停止烘干" else "确认开始烘干"
         is Move -> if(confirmedHome)"已回零，确认移动" else "确认执行"
         is Change -> if(to==255)"确认退料" else "确认进料"
         else -> "确认执行"
     }
     fun blocked(r:Report):String? {
+        if(this is Dry)return guard(r)
         val kind=r.kind
         if(kind!=null){
             if(this is Heat && bed && target>kind.bedLimit)return "${kind.title} 热床最高 ${kind.bedLimit}°C"
@@ -84,7 +107,7 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
         }
         val tuning=this is Fan || this is Heat && bed
         if(tuning && r.state in listOf("PAUSE","RUNNING")){
-            if(r.error!=0L || r.busyAms)return "打印机忙碌或报错"
+            if(r.hasPrintFault || r.busyAms)return "打印机忙碌或报错"
             if(this is Heat && target==0)return "打印中不能关闭热床"
         }else if(this is Change){
             r.changeBlock?.let{return it}
@@ -110,6 +133,7 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
                     r.tray!=from -> "当前料槽已变化"
                     to==255 && from==255->"当前没有已装载的耗材"
                     to==from->"该料槽已装载"
+                    to!=255 && r.dryers[slotUnit(to)]?.idle==false -> "烘干仓暂不可进料"
                     to==255 && from?.hasTrayAddress()!=true -> "请确认当前料槽"
                     Rack.forNumber(if(to==255)from?:255 else to)?.let{it!=r.rack}==true -> "料箱已变化"
                     to!=255 && !r.present(to)->"料槽为空或未识别"
@@ -124,7 +148,15 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
         check(blocked(r)==null)
         check(!r.failedUnload || confirmedUnloadFault)
         val p=json("sequence_id" to sequence)
-        if(this is Change){
+        if(this is Dry){
+            val types=r.slots.filter{slotUnit(it.number)==unit && r.hasReel(it.number)}.map{it.type}.distinct()
+            p.put("command","ams_filament_drying").put("ams_id",unit).put("mode",if(stop)0 else 1)
+                .put("filament",if(stop)"" else types.singleOrNull().orEmpty())
+                .put("temp",temp).put("duration",hours).put("humidity",0)
+                .put("rotate_tray",rotate).put("cooling_temp",if(stop)0 else 45)
+                .put("close_power_conflict",false)
+            if(!stop)p.put("zone_id",0)
+        }else if(this is Change){
             val unload=to==255
             val n=if(unload)requireNotNull(from) else to
             val unit=requireNotNull(slotUnit(n))

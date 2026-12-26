@@ -500,7 +500,8 @@ internal class DemoDevices {
     }
 }
 
-@Composable internal fun SpoolPage(r:Report,block:String?,online:Boolean,edit:(Spool)->Unit,choose:(Int)->Unit){
+@Composable internal fun SpoolPage(r:Report,block:String?,online:Boolean,edit:(Spool)->Unit,
+                                  waiting:Int?,dry:(Int)->Unit,choose:(Int)->Unit){
     val units=r.amsUnits
     var current by remember(r.tray,units){mutableIntStateOf(r.activeAms.takeIf{it in units}?:units.first())}
     val numbers=r.unitSlots(current)
@@ -508,7 +509,9 @@ internal class DemoDevices {
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=10.dp).padding(bottom=10.dp)){
         val tall=maxHeight>450.dp
         val gap=if(numbers.size>7)4.dp else if(numbers.size>4)6.dp else 10.dp
-        val selectorWidth=maxWidth*.42f
+        val dryer=r.dryers[current]?.takeIf{online}
+        val locked=dryer?.idle==false || waiting==current
+        val selectorWidth=maxWidth*if(dryer==null).42f else .26f
         val width=((maxWidth-gap*(numbers.size-1))/numbers.size.coerceAtLeast(1)).coerceAtLeast(72.dp)
         val compact=width<136.dp
         val scroll=rememberScrollState()
@@ -534,7 +537,7 @@ internal class DemoDevices {
                     Column(Modifier.width(width).fillMaxHeight().clip(PanelCardShape)
                         .background(if(active)Color(0xFF2F4033) else SurfaceColor)
                         .border(1.dp,if(active)Mint else Color.Transparent,PanelCardShape)
-                        .clickable(enabled=n.hasTrayAddress() && (!missing || active)){choose(if(active)255 else n)}
+                        .clickable(enabled=n.hasTrayAddress() && (active || (!locked && !missing))){choose(if(active)255 else n)}
                         .padding(if(compact)5.dp else 10.dp),
                         verticalArrangement=Arrangement.spacedBy(5.dp),horizontalAlignment=Alignment.CenterHorizontally){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
@@ -552,14 +555,23 @@ internal class DemoDevices {
                 }
             }
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                Txt(r.usageNote.ifBlank{if(extended)when{
+                val hint=when{
+                    waiting==current -> "正在确认烘干状态"
+                    locked -> "${unitName(current)} 仓暂不可进料"
+                    else -> ""
+                }
+                Txt(hint.ifBlank{r.usageNote}.ifBlank{if(extended)when{
                     !online -> "等待打印机连接"
                     numbers.none{n->r.slots.any{it.number==n}} -> "正在获取耗材数据"
                     r.tray in numbers -> "${slotName(requireNotNull(r.tray))} 使用中 · ${r.current.orEmpty()}"
                     else -> "已装载 ${numbers.count{r.hasReel(it)}} / ${numbers.size}"
-                } else block ?: when(r.tray){254->"外置料架";255,null->"点选料槽进料";else->"点选料槽进料 · 点当前槽退料"}},
-                    if(tall)19 else 15,if(r.current!=null)Mint else Muted,false,
+                } else block ?: when(r.tray){254->"外置料架";in numbers->"点选料槽进料 · 点当前槽退料";else->"点选料槽进料"}},
+                    if(tall)19 else 15,if(locked)Muted else if(r.current!=null)Mint else Muted,false,
                     Modifier.weight(1f).basicMarquee(iterations=Int.MAX_VALUE))
+                if(dryer!=null){
+                    Action(if(current==waiting)"确认中" else dryer.label,Icons.Rounded.LocalFireDepartment,
+                        color=Amber,compact=!tall){dry(current)}
+                }
                 if(online)r.amsTemps[current]?.let{temp->
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
                         Glyph(Icons.Rounded.Thermostat,Amber,if(tall)22 else 18)

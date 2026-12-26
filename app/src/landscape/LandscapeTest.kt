@@ -50,6 +50,37 @@ class TabletTest {
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class OnePlusTest {
     @Test fun phonePanel()=render(2297,1080,"8t-")
+
+    @Test fun successNotificationFollowsSystemSound(){
+        val app=org.robolectric.RuntimeEnvironment.getApplication() as PanelApp
+        val manager=app.getSystemService(android.app.NotificationManager::class.java)
+        val printer=Printer("192.168.1.23","DEMO12345678901","12345678")
+        val finished=sample.copy(state="FINISH",progress=100)
+        val original=app.config.value
+        fun alert()=manager.activeNotifications.singleOrNull{it.id==SUCCESS_NOTIFICATION}
+        try{
+            shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+            app.config.value=original.copy(printer=printer,printSuccessAlert=false)
+            app.notifyPrintSuccess(printer,finished)
+            check(alert()==null)
+            app.config.value=app.config.value.copy(printSuccessAlert=true)
+            app.notifyPrintSuccess(printer.copy(ip="192.168.1.25"),finished)
+            check(alert()==null)
+            app.notifyPrintSuccess(printer,finished)
+            val notification=checkNotNull(alert()).notification
+            check(notification.channelId==SUCCESS_CHANNEL && notification.channelId!="printer")
+            check(notification.extras.getString(android.app.Notification.EXTRA_TITLE)=="打印成功")
+            check(notification.extras.getString(android.app.Notification.EXTRA_TEXT)==sample.name)
+            check(notification.contentIntent!=null && notification.flags and android.app.Notification.FLAG_AUTO_CANCEL!=0)
+            val channel=checkNotNull(manager.getNotificationChannel(SUCCESS_CHANNEL))
+            check(channel.sound==android.provider.Settings.System.DEFAULT_NOTIFICATION_URI)
+            check(channel.importance==android.app.NotificationManager.IMPORTANCE_DEFAULT)
+            check(channel.audioAttributes.usage==android.media.AudioAttributes.USAGE_NOTIFICATION)
+        }finally{
+            manager.cancel(SUCCESS_NOTIFICATION)
+            app.config.value=original
+        }
+    }
 }
 
 // Find X9 Pro at 480 dpi with the 120px cutout inset excluded.
@@ -250,7 +281,7 @@ private fun render(w:Int,h:Int,prefix:String) {
             check(!sheet.isShowing)
         }
         val meters=listOf(Device(name="打印间",route=Route.MI,model="miaomiaoce.sensor_ht.t2",id="m1"),
-            Device(name="干燥箱",route=Route.MI,model="xiaomi.sensor_ht.mini",id="m2"))
+            Device(name="干燥箱",route=Route.HA).withSensors("sensor.box_temperature","sensor.box_humidity"))
         activity.app.readings.value=activity.app.readings.value+meters.mapIndexed{i,d->
             d.key to Reading(busy=true,note="",climate=Climate(23.5+i,42.0-i*25))
         }
@@ -280,6 +311,7 @@ private fun render(w:Int,h:Int,prefix:String) {
         click("智能")
         frame("climate")
         check(hasText("23.5°C") && hasText("42%") && hasText("打印间"))
+        check(hasText("24.5°C") && hasText("17%"))
         check(!hasText("联动") && !hasText("温湿度联动"))
         if(prefix=="x9-"){
             val rack=Rack.P3C
@@ -690,6 +722,44 @@ private fun render(w:Int,h:Int,prefix:String) {
         click("退出演示");frame("exit")
         if(prefix=="8t-"){
             val printer=activity.app.bambu
+            val pause=sample.copy(state="PAUSE",error=0x03008013L)
+            fun pausedFrame(r:Report){
+                printer.status.value=Link(r,online=true,at=now())
+                frame("pause-state")
+            }
+            fun showing()=org.robolectric.shadows.ShadowDialog.getLatestDialog()?.isShowing==true
+            pausedFrame(pause.copy(error=0x03008001))
+            check(!showing())
+            pausedFrame(pause)
+            check(showing()){"No layer pause dialog, foreground=${app.foreground.value}, black=${app.black.value}, state=${printer.status.value.report.status}"}
+            check(hasText("已到暂停层")){"Missing pause status"}
+            check(hasText(sample.name)){"Missing task name during layer pause"}
+            val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            val prompt=checkNotNull(composeRoot(dialog.window!!.decorView))
+            val panel=prompt as View
+            panel.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.AT_MOST))
+            panel.layout(0,0,panel.measuredWidth,panel.measuredHeight)
+            val shot=Bitmap.createBitmap(panel.width,panel.height,Bitmap.Config.ARGB_8888)
+            panel.draw(Canvas(shot))
+            File("build/preview/8t-layer-pause.png").outputStream().use{shot.compress(Bitmap.CompressFormat.PNG,100,it)}
+            shot.recycle()
+            val promptNodes=nodes(prompt.semanticsOwner.rootSemanticsNode)
+            fun label(s:String)=promptNodes.single{it.config.getOrNull(SemanticsProperties.Text)?.any{v->v.text==s}==true}
+            label("第 314 层")
+            label("继续打印")
+            check(label("稍后处理").config[SemanticsActions.OnClick].action!!.invoke())
+            pausedFrame(pause.copy(nozzle=210.0))
+            check(!showing() && printer.status.value.report.layerPause)
+            pausedFrame(sample)
+            pausedFrame(pause.copy(layer=320))
+            check(showing())
+            pausedFrame(pause.copy(error=0x03008003))
+            check(!showing() && hasText("打印错误  0x3008003"))
+            pausedFrame(pause)
+            check(showing())
+            pausedFrame(sample)
+            check(!showing())
             printer.status.value=Link(sample.copy(state="FINISH",progress=100,left=0,layer=sample.layers,nozzle=28.0,bed=27.0,nozzleTarget=0,bedTarget=0),
                 online=true,at=now())
             fun checkStats(){
@@ -888,6 +958,49 @@ private fun render(w:Int,h:Int,prefix:String) {
             printer.status.value=single.copy(report=two.copy(amsHumidity=emptyMap()),at=now())
             frame("ams-without-humidity")
             check(!hasText("湿度 3 级") && !hasText("湿度 32%"))
+            check(!hasText("烘干"))
+            fun dryFrame(name:String,button:String,press:String){
+                shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+                val sheet=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+                check(sheet.isShowing){name}
+                val tree=checkNotNull(composeRoot(sheet.window!!.decorView))
+                val content=tree as View
+                content.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.AT_MOST))
+                content.layout(0,0,content.measuredWidth,content.measuredHeight)
+                val bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
+                val canvas=Canvas(bitmap)
+                view.draw(canvas)
+                canvas.drawColor(0x99000000.toInt())
+                canvas.translate((w-content.width)/2f,(h-content.height)/2f)
+                content.draw(canvas)
+                File("build/preview/8t-$name.png").outputStream().use{bitmap.compress(Bitmap.CompressFormat.PNG,100,it)}
+                bitmap.recycle()
+                val all=nodes(tree.semanticsOwner.rootSemanticsNode)
+                fun action(text:String)=all.single{
+                    it.config.getOrNull(SemanticsActions.OnClick)!=null &&
+                    it.config.getOrNull(SemanticsProperties.Text)?.any{s->s.text==text}==true
+                }
+                check(!action(button).config.contains(SemanticsProperties.Disabled)){"$button disabled"}
+                check(action(press).config[SemanticsActions.OnClick].action!!.invoke())
+                shadowOf(Looper.getMainLooper()).idleFor(350,TimeUnit.MILLISECONDS)
+            }
+            val ready=two.copy(amsState=0,state="IDLE",error=0).merge(json("ams" to json("ams" to org.json.JSONArray().put(
+                json("id" to "1","info" to "03","dry_sf_reason" to org.json.JSONArray())))))
+            printer.status.value=single.copy(report=ready,at=now())
+            frame("dryer-idle")
+            click("烘干")
+            dryFrame("dryer","开始烘干","开始烘干")
+            dryFrame("dryer-confirm","确认开始烘干","取消")
+            val drying=ready.merge(json("ams" to json("ams" to org.json.JSONArray().put(
+                json("id" to "1","info" to "00800023","dry_time" to 125,"temp" to "44.5",
+                    "dry_setting" to json("dry_filament" to "PLA","dry_duration" to 4,"dry_temperature" to 45))))))
+            printer.status.value=single.copy(report=drying,at=now())
+            frame("dryer-running")
+            check(hasText("B 仓暂不可进料"))
+            click("除湿中 2h 5m")
+            dryFrame("dryer-status","停止烘干","停止烘干")
+            dryFrame("dryer-stop","确认停止烘干","取消")
             printer.status.value=single.copy(at=now())
             frame("ams-restored")
             checkTransfer("A3","确认进料")
@@ -1019,6 +1132,7 @@ private fun render(w:Int,h:Int,prefix:String) {
         checkUpdateRow("检查更新")
         check(hasText("v${BuildConfig.VERSION_NAME}"))
         check(hasText("离开后自动息屏"))
+        check(hasText("打印成功提醒"))
         check(!hasText("后台保持打印连接"))
         // A test image with only one eligible launcher can already resolve HOME to this app.
         check(hasText("系统设置") && (hasText("设为桌面") xor hasText("更换桌面")))

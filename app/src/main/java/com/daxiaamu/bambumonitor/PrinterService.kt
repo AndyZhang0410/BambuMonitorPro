@@ -2,8 +2,10 @@ package com.daxiaamu.bambumonitor
 
 import android.app.*
 import android.content.Intent
+import android.media.AudioAttributes
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -25,6 +27,45 @@ internal fun Link.printNotice():PrintNotice{
         else PrintNotice(r.status)
 }
 
+internal fun Report.finishedAfter(previous:Report):Boolean {
+    if(state!="FINISH" || hasPrintFault || !previous.printing || previous.connectionId!=connectionId)return false
+    // Local jobs can have no task ID or use 0 as a placeholder.
+    return taskId.isBlank() || taskId=="0" || previous.taskId.isBlank() || previous.taskId=="0" || taskId==previous.taskId
+}
+
+internal const val SUCCESS_CHANNEL="print_success"
+internal const val SUCCESS_NOTIFICATION=13
+
+private fun android.content.Context.openPanelIntent():PendingIntent {
+    val open=Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    return PendingIntent.getActivity(this,2,open,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+}
+
+internal fun PanelApp.notifyPrintSuccess(printer:Printer,report:Report){
+    val cfg=config.value
+    if(!cfg.printSuccessAlert || cfg.printer!=printer || !printer.ready)return
+    val manager=getSystemService(NotificationManager::class.java)
+    try{
+        if(!manager.areNotificationsEnabled())return
+        if(manager.getNotificationChannel(SUCCESS_CHANNEL)==null){
+            val channel=NotificationChannel(SUCCESS_CHANNEL,"打印成功",NotificationManager.IMPORTANCE_DEFAULT)
+            channel.setSound(Settings.System.DEFAULT_NOTIFICATION_URI,AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+            manager.createNotificationChannel(channel)
+        }
+        val name=report.name.ifBlank{report.gcodeFile.substringAfterLast('/')}.ifBlank{"打印任务已完成"}
+        val note=Notification.Builder(this,SUCCESS_CHANNEL).setSmallIcon(R.drawable.logo)
+            .setContentTitle("打印成功").setContentText(name)
+            .setCategory(Notification.CATEGORY_STATUS).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(openPanelIntent()).setAutoCancel(true)
+            .apply{report.timing.duration()?.let{setSubText("耗时 $it")}}
+            .build()
+        manager.notify(SUCCESS_NOTIFICATION,note)
+    }catch(_:SecurityException){
+        // The system can revoke notification permission between the check and notify().
+    }
+}
+
 /** Keep the MQTT session independent of both the activity and the optional camera. */
 class PrinterService:Service(){
     private val app get()=application as PanelApp
@@ -39,8 +80,7 @@ class PrinterService:Service(){
         }
         val manager=getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("printer","打印机连接",NotificationManager.IMPORTANCE_LOW))
-        val open=Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val pending=PendingIntent.getActivity(this,2,open,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val pending=openPanelIntent()
         fun notification(info:PrintNotice)=Notification.Builder(this,"printer").setSmallIcon(R.drawable.logo)
             .setContentTitle("拓竹工作台 · ${info.text}").setContentText("正在监听打印状态 · 点此返回工作台")
             .setContentIntent(pending).setCategory(Notification.CATEGORY_SERVICE)

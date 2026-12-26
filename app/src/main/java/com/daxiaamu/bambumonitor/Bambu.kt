@@ -189,7 +189,17 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                         override fun deliveryComplete(token:IMqttDeliveryToken?){}
                         override fun messageArrived(topic:String,msg:MqttMessage) {
                             val p=runCatching { JSONObject(String(msg.payload)).optJSONObject("print") }.getOrNull() ?: return
-                            if(p.optString("command")=="push_status" || p.has("gcode_state") || p.has("ams") || p.has("lights_report") || p.has("home_flag") || p.has("fan_gear") ||
+                            if(p.optString("command")=="ams_filament_drying" && g==generation){
+                                val request=dryRequest.value
+                                if(request!=null && request.first==p.optString("sequence_id") &&
+                                    (p.optString("result").lowercase() in listOf("fail","failed","error") || p.optInt("reason",0)!=0) &&
+                                    dryRequest.compareAndSet(request,null)){
+                                    (context as PanelApp).notice("烘干指令被拒绝，请检查机身提示及控制权限")
+                                }
+                                if(!p.has("ams"))return
+                            }
+                            if(p.optString("command")=="push_status" || p.has("gcode_state") || p.has("print_error") || p.has("stg_cur") ||
+                                p.has("ams") || p.has("lights_report") || p.has("home_flag") || p.has("fan_gear") ||
                                 p.has("chamber_temper") || p.optJSONObject("device")?.has("ctc")==true) {
                                 if(inbox.trySend(p to now()).isFailure) inbox.close()
                             } else if((p.optString("result").equals("fail",true) || p.optInt("reason",0)!=0) && g==generation) {
@@ -217,11 +227,20 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                         entry?.getOrNull()?.let { (delta,receivedAt)->
                             val fanUpdate=delta.fanReadings()
                             val next=report.merge(delta,fanUpdate,p1s=c.kind==PrinterKind.P1S)
+                            // Use consecutive reports from this MQTT session. The UI retains
+                            // offline snapshots and its progress notifications are throttled.
+                            val completed=next.finishedAfter(report)
                             val at=System.currentTimeMillis()-(now()-receivedAt)
                             val timing=tracker.update(next,delta,at,last!=0L && receivedAt-last in 0L..12_000L)
                             report=next.copy(timing=timing)
                             last=receivedAt;wait=2
                             val light=delta.chamberLight()
+                            if(completed && g==generation){
+                                val finished=report
+                                scope.launch{
+                                    if(g==generation)(context as PanelApp).notifyPrintSuccess(c,finished)
+                                }
+                            }
                             if(g==generation)synchronized(book){
                                 book.observe(report,receivedAt)
                                 val decorated=book.decorate(report)
@@ -298,11 +317,12 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             }
         }
     }
-    suspend fun send(cmd:String,arg:String)=withContext(Dispatchers.IO) {
+    suspend fun send(cmd:String,arg:String,expectedPause:Report?=null)=withContext(Dispatchers.IO) {
         val c=printer
         val client=checkNotNull(current)
         val link=status.value
         check(link.staleBlock(now())==null)
+        if(expectedPause!=null)check(cmd=="resume" && link.report.sameLayerPause(expectedPause))
         when(cmd) {
             "pause","print_speed" -> check(link.report.state=="RUNNING")
             "resume" -> check(link.report.state=="PAUSE")
@@ -336,6 +356,27 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
         }
     }
     internal val manualUntil=MutableStateFlow(0L)
+    internal val dryRequest=MutableStateFlow<Pair<String,Manual.Dry>?>(null)
+    private fun verifyDryer(session:MqttClient,device:Printer,request:Pair<String,Manual.Dry>){
+        scope.launch(Dispatchers.IO){
+            val action=request.second
+            try{
+                // Only refresh telemetry. Never retry a heating command on timeout.
+                for(i in 1..24){
+                    delay(500)
+                    if(current!==session || dryRequest.value!=request)return@launch
+                    val dryer=status.value.report.dryers[action.unit] ?: return@launch
+                    if(action.confirmedBy(dryer))return@launch
+                    if(dryer.stage in 5..6 || (!action.stop && dryer.restriction!=null && dryer.reasons?.firstOrNull() !in listOf(4,6))){
+                        (context as PanelApp).notice(dryer.restriction ?: dryer.status)
+                        return@launch
+                    }
+                    if(i==2 || i==12)runCatching{publish(session,device,"pushall","")}
+                }
+                (context as PanelApp).notice("未确认烘干状态，请查看机身")
+            }finally{dryRequest.compareAndSet(request,null)}
+        }
+    }
     private val sending=java.util.concurrent.atomic.AtomicBoolean(false)
     internal suspend fun operate(action:Manual,confirmed:Report) {
         val session=current ?: throw DeviceError("请先连接打印机")
@@ -363,7 +404,11 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 (link.staleBlock(time) ?: action.blocked(link.report))?.let{throw DeviceError(it)}
                 if(confirmed.state!=link.report.state || confirmed.error!=link.report.error)
                     throw DeviceError("打印状态已变化，请重新确认")
-                val packet=action.packet(link.report,Commands.next(),confirmedUnloadFault=confirmed.failedUnload)
+                val sequence=Commands.next()
+                val packet=action.packet(link.report,sequence,confirmedUnloadFault=confirmed.failedUnload)
+                val request=if(action is Manual.Dry)sequence to action else null
+                if(request!=null && !dryRequest.compareAndSet(null,request))throw DeviceError("正在确认烘干状态")
+                if(action is Manual.Change && dryRequest.value!=null)throw DeviceError("正在确认烘干状态")
                 if(index!=null){
                     val claim=checkNotNull(fan)
                     val sent=claim.copy(sentAt=now())
@@ -373,6 +418,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 }
                 manualUntil.value=time+action.holdMs
                 session.publish("device/${device.serial}/request",packet.toByteArray(),0,false)
+                if(request!=null)verifyDryer(session,device,request)
                 if(index!=null)verifyFan(session,device,index,checkNotNull(fan))
                 if(action===Manual.Home)scope.launch(Dispatchers.IO){
                     for(wait in listOf(10000L,15000L,5000L)){
@@ -383,6 +429,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                 }
             }
         }catch(e:Exception){
+            if(action is Manual.Dry)dryRequest.update{if(it?.second===action)null else it}
             if(index!=null)status.update{it.setFan(index,fan,null)}
             throw e
         }finally{sending.set(false)}

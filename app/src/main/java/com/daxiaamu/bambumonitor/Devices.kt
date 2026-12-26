@@ -41,12 +41,10 @@ object Home {
         if(body!=null) req.post(body.toString().toRequestBody("application/json".toMediaType()))
         return request(req.build())
     }
-    fun devices(c:Config)=JSONArray(api(c,"states")).objects().mapNotNull {
-        val id=it.getString("entity_id")
-        if(id.substringBefore('.') !in listOf("light","switch","fan","input_boolean")) null
-        else Device(name=it.optJSONObject("attributes")?.optString("friendly_name",id)?:id,route=Route.HA,id=id,model=id)
-    }.sortedBy { it.name }
+    internal fun catalog(c:Config)=HaCatalog(JSONArray(api(c,"states")).objects())
+    internal fun climate(c:Config,d:Device)=readHaClimate(d){id->JSONObject(api(c,"states/$id"))}
     fun state(c:Config,d:Device,value:Boolean?):Boolean {
+        if(d.isMeter || d.id.startsWith("sensor."))throw DeviceError("温湿度计仅读取数据")
         if(value!=null) {
             val service=if(value) "turn_on" else "turn_off"
             api(c,"services/"+d.id.substringBefore('.')+"/"+service,json("entity_id" to d.id))

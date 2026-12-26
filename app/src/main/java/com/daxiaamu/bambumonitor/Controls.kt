@@ -79,7 +79,15 @@ import kotlin.math.roundToInt
     val ask:(Manual)->Unit=remember { { request -> latestAsk.value(request) } }
     var editing by remember(visible,link.online){mutableStateOf<Spool?>(null)}
     editing?.let{s->StockEditor(app,r,s,demo,connectionBlock ?: r.idleBlock,simulate){editing=null}}
-    if(tab==4)SpoolPage(r,changeBlock,demo || link.online,{editing=it}){ask(r.change(it))}
+    val request by app.bambu.dryRequest.collectAsState()
+    var dryer by remember(tab,visible,link.online,r.connectionId){mutableStateOf<Int?>(null)}
+    val dryBlock=connectionBlock ?: if(request!=null)"正在确认烘干状态" else null
+    dryer?.let{unit->
+        val d=r.dryers[unit]
+        if(d==null)LaunchedEffect(unit){dryer=null}
+        else DryerSheet(unit,d,r,dryBlock,{dryer=null}){dryer=null;ask(it)}
+    }
+    if(tab==4)SpoolPage(r,changeBlock,demo || link.online,{editing=it},request?.second?.unit,{dryer=it}){ask(r.change(it))}
     else PrinterPage(r,axisBlock,block==null,changeBlock==null,unlocked>tick,ask,{picking=true},{heater=it})
     if(picking)Sheet("选择 AMS 料槽",{picking=false}){
         val list=r.slots.filter{r.present(it.number)}
@@ -98,9 +106,12 @@ import kotlin.math.roundToInt
     }
     heater?.let { bed->TemperatureSheet(bed,r,{heater=null}){heater=null;ask(Manual.Heat(bed,it))} }
     pending?.let { action->
-        val reason=connectionBlock ?: action.blocked(r)
+        val reason=(if(action is Manual.Dry)dryBlock else connectionBlock) ?: action.blocked(r)
         Sheet((if(demo)"演示 · " else "")+action.labelFor(r.kind),{pending=null}){
             val msg=when(action){
+                is Manual.Dry -> if(action.stop)"停止后仍可能需要冷却，请留意机身提示。" else
+                    "${action.temp}°C · ${action.hours} 小时 · ${if(action.rotate)"转动料盘" else "不转动料盘"}\n"+
+                    "整仓加热。请确认所有耗材和料盘均耐受此温度，已退料、合盖，供电符合要求。"
                 Manual.Home -> "喷头和热床将移动。取下成品，清空运动范围，确认热床下方无异物。完成前请勿伸手或继续操作。"
                 is Manual.Move -> if(action.confirmedHome)"打印机未提供分轴状态。请目视确认已完成回零、机器已停稳，成品已取下且运动范围无遮挡。仅执行这一步。" else "确认已取下成品，喷头和热床周围无遮挡。执行本次移动后，30 秒内点按方向键会直接移动。"
                 is Manual.Fan -> "调整风扇转速"
@@ -109,6 +120,7 @@ import kotlin.math.roundToInt
                 is Manual.Heat -> if(action.target==0)"将目标温度设为 0°C，降温需要时间。" else if(r.printing)"打印中调整热床可能影响附着力，后续切片指令可能覆盖设定。" else "请确认温度适合耗材及打印板。加热期间请在场看护，用完请停止加热。"
             }
             val prompt=when{
+                action is Manual.Dry -> msg
                 action is Manual.Change && r.rack!=null ->
                     "打印机会加热并移动。请清空运动范围，按机身提示手动送入或抽出耗材。"
                 r.stopped && action is Manual.Change && action.to==255 ->
