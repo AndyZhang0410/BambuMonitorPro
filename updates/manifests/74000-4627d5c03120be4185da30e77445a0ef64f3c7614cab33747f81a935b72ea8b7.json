@@ -1,0 +1,23 @@
+{
+  "changelog": "## 更新内容\r\n\r\n1. **智能开关自动同步。** 通过小爱、米家 App、实体按键或 Home Assistant 切换开关后，首页和「智能」页会自动更新。前台亮屏时，米家云端约每 5 秒查询一次，局域网直连和 Home Assistant 约每 3 秒查询一次。\r\n2. **支持米家重新登录。** 授权失效后，进入「智能 → ＋」，点「重新扫码登录米家」。用原账号扫码后保留设备、排序和联动，无需退出账号。\r\n3. **修复人体联动漏开灯。** 在 30 秒关灯延时内离开又返回，即使面板仍显示灯已开，也会重新发送开灯指令。减少空房间误判为有人的情况。\r\n4. **打印开始时自动显示 3D 模型。** 提前缓存切片并准备预览，加载较慢时显示进度。手动切换画面后，本次打印保留所选画面。\r\n5. **优化模型加载、旋转和换层。** 使用 Rust 解析切片，减少重复处理。全屏预览优先由 GPU 直接绘制到屏幕，停止拖动后恢复完整画质。\r\n\r\n[更新日志与截图](https://github.com/daxiaamu/BambuMonitorPro/blob/v1.4.66/docs/v1.4.66/README.md)\r\n",
+  "channel": "stable",
+  "maxForcedVersionCode": 0,
+  "policyRevision": 74000,
+  "publishedAt": "2026-12-29T12:50:52Z",
+  "schemaVersion": 1,
+  "sha256": "4928e1cd288e101a5ca16afadb11d0a83f5ad7bd5595505f663ba6190a708995",
+  "size": 31812645,
+  "urls": [
+    "https://v6.gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://gh.monlor.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://gh.3w.pm/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://ghp.keleyaa.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://v6.gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://ghproxy.vip/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk",
+    "https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.66/BambuMonitorPro-1.4.66.apk"
+  ],
+  "versionCode": 74,
+  "versionName": "1.4.66"
+}
