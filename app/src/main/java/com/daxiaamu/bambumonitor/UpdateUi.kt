@@ -2,7 +2,9 @@ package com.daxiaamu.bambumonitor
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
@@ -135,7 +137,7 @@ internal fun renderNotes(notes:String)=buildAnnotatedString {
     val scroll=rememberScrollState()
     var resumeAfterGrant by remember{mutableStateOf(false)}
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
-        if(activity.packageManager.canRequestPackageInstalls())resumeAfterGrant=true
+        if(Build.VERSION.SDK_INT<26 || activity.packageManager.canRequestPackageInstalls())resumeAfterGrant=true
         else error="未允许安装，授权后可继续"
     }
     fun install(){
@@ -144,14 +146,20 @@ internal fun renderNotes(notes:String)=buildAnnotatedString {
         error=""
         scope.launch {
             try{
-                val intent=prepareInstall(activity,info){progress=it}
+                val apk=prepareInstall(activity,info){progress=it}
                 ready=true
                 if(manager.state.value.latest?.key!=info.key)return@launch
                 if(!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                     !activity.app.visible || activity.app.black.value)return@launch
-                if(!activity.packageManager.canRequestPackageInstalls()){
+                if(Build.VERSION.SDK_INT>=26 && !activity.packageManager.canRequestPackageInstalls()){
                     permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+activity.packageName)))
-                }else activity.startActivity(intent)
+                }else if(Build.VERSION.SDK_INT==23){
+                    installMarshmallow(activity.applicationContext,apk)
+                }else{
+                    val uri=FileProvider.getUriForFile(activity,activity.packageName+".updates",apk)
+                    activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                }
             }catch(e:CancellationException){throw e}
             catch(_:Exception){
                 error=if(ready)"暂时无法启动安装，请检查安装权限" else "下载或校验失败，请检查网络和可用空间后重试"

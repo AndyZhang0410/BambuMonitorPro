@@ -113,17 +113,23 @@ private fun render(w:Int,h:Int,prefix:String) {
                     check(prefs.getString("stable",null)==encodeManifest(raw))
                 }
                 prefs.edit().clear().commit()
-                var requests=0
+                val requests=mutableListOf<String>()
+                val channels=if(BuildConfig.VERSION_NAME.contains("beta",true))listOf("stable","beta") else listOf("stable")
                 val gate=CompletableDeferred<Unit>()
-                val client=PanelUpdates(app,this){_,_-> requests++;gate.await();exampleUpdate() }
+                val client=PanelUpdates(app,this){channel,_->
+                    requests+=channel
+                    gate.await()
+                    if(channel=="beta")throw java.io.IOException("No beta published")
+                    exampleUpdate()
+                }
                 val auto=async{client.check(false)}
                 val user=async{client.check(true)}
                 yield()
                 gate.complete(Unit)
                 val info=auto.await().getOrThrow()!!
-                check(user.await().getOrThrow()==info && requests==1)
+                check(user.await().getOrThrow()==info && requests==channels)
                 client.read(info)
-                check(!client.state.value.unread && client.check(true).getOrThrow()==info && requests==2)
+                check(!client.state.value.unread && client.check(true).getOrThrow()==info && requests==channels+channels)
                 check(!PanelUpdates(app,this).state.value.unread)
                 prefs.edit().clear().commit()
             }

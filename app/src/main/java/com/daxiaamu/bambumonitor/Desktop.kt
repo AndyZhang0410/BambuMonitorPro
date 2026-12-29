@@ -2,6 +2,7 @@ package com.daxiaamu.bambumonitor
 
 import android.Manifest
 import android.app.NotificationManager
+import androidx.core.app.NotificationManagerCompat
 import android.app.role.RoleManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -54,9 +55,9 @@ private fun Context.ownsHome():Boolean {
     val pkg=activity.packageName
     val home=remember(revision){runCatching{activity.ownsHome()}.getOrDefault(false)}
     val allowed=remember(revision){activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(pkg)}
-    val manager=activity.getSystemService(NotificationManager::class.java)
-    val channelBlocked=remember(revision){manager.getNotificationChannel("printer")?.importance==NotificationManager.IMPORTANCE_NONE}
-    val alertChannel=remember(revision){manager.getNotificationChannel(SUCCESS_CHANNEL)}
+    val manager=NotificationManagerCompat.from(activity)
+    val channelBlocked=remember(revision){Build.VERSION.SDK_INT>=26 && manager.getNotificationChannelCompat("printer")?.importance==NotificationManager.IMPORTANCE_NONE}
+    val alertChannel=remember(revision){manager.getNotificationChannelCompat(SUCCESS_CHANNEL)}
     val notifications=remember(revision){manager.areNotificationsEnabled()}
     val result=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){revision++}
     val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){revision++}
@@ -72,10 +73,15 @@ private fun Context.ownsHome():Boolean {
                 return
             }
         }
+        if(Build.VERSION.SDK_INT<24)return launch(Intent(Settings.ACTION_HOME_SETTINGS),Intent(Settings.ACTION_SETTINGS))
         launch(Intent(Settings.ACTION_HOME_SETTINGS),Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),Intent(Settings.ACTION_SETTINGS))
     }
     val details=Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:$pkg"))
     fun enableNotifications(channel:String?=null){
+        if(Build.VERSION.SDK_INT<26){
+            launch(details)
+            return
+        }
         val system=Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,pkg)
         when{
             Build.VERSION.SDK_INT>=33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED &&
@@ -105,7 +111,8 @@ private fun Context.ownsHome():Boolean {
         }
         if(showAlertHelp)Sheet("打印成功提醒",{showAlertHelp=false}){
             Txt("打印成功后发送一条通知，播放系统默认通知音。暂停、取消和失败时不会提醒。",16,White,lines=4)
-            Hint("声音受手机通知音量、静音、勿扰模式和「打印成功」通知类别设置影响。关闭提醒后仍会显示常驻打印进度。")
+            Hint(if(Build.VERSION.SDK_INT>=26)"声音受手机通知音量、静音、勿扰模式和「打印成功」通知类别设置影响。关闭提醒后仍会显示常驻打印进度。"
+                else "声音受手机通知音量、静音和勿扰模式影响。关闭提醒后仍会显示常驻打印进度。")
         }
         if(!notifications || channelBlocked){
             TextButton(onClick={enableNotifications("printer")}){

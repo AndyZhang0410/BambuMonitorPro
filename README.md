@@ -6,7 +6,7 @@ BambuMonitorPro 是用于拓竹打印机的 Android 横屏控制面板。通过�
 
 工作台支持接入米家和 Home Assistant 设备。可在首页和「智能」页查看米家和 Home Assistant 温湿度计读数。启用前摄检测后，检测到人体时可唤醒屏幕。工作灯可按人体检测结果开关，排风扇可按耗材类型开关。
 
-支持 Android 8.0 及以上版本，适用于横放的手机和平板。基础功能无需 Root、Xposed 或 Home Assistant。本项目由社区开发，与拓竹、小米无官方关联。
+当前源码最低支持 Android 6.0（API 23），适用于横放的手机和平板。已发布的 v1.4.66 仍需 Android 8.0 及以上版本。基础功能无需 Root、Xposed 或 Home Assistant。本项目由社区开发，与拓竹、小米无官方关联。
 
 [下载 APK](https://github.com/daxiaamu/BambuMonitorPro/releases/latest) · [抖音演示](https://www.douyin.com/video/7720439311929974500) · [更新日志](docs/v1.4.66/README.md) · [界面截图](#界面截图) · [所有版本](https://github.com/daxiaamu/BambuMonitorPro/releases) · [自行构建](#构建与测试)
 

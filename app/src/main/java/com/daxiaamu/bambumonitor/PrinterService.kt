@@ -1,6 +1,8 @@
 package com.daxiaamu.bambumonitor
 
 import android.app.*
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import android.content.Intent
 import android.media.AudioAttributes
 import android.os.Build
@@ -46,17 +48,18 @@ internal fun PanelApp.notifyPrintSuccess(printer:Printer,report:Report){
     if(!cfg.printSuccessAlert || cfg.printer!=printer || !printer.ready)return
     val manager=getSystemService(NotificationManager::class.java)
     try{
-        if(!manager.areNotificationsEnabled())return
-        if(manager.getNotificationChannel(SUCCESS_CHANNEL)==null){
+        if(!NotificationManagerCompat.from(this).areNotificationsEnabled())return
+        if(Build.VERSION.SDK_INT>=26 && manager.getNotificationChannel(SUCCESS_CHANNEL)==null){
             val channel=NotificationChannel(SUCCESS_CHANNEL,"打印成功",NotificationManager.IMPORTANCE_DEFAULT)
             channel.setSound(Settings.System.DEFAULT_NOTIFICATION_URI,AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_NOTIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
             manager.createNotificationChannel(channel)
         }
         val name=report.name.ifBlank{report.gcodeFile.substringAfterLast('/')}.ifBlank{"打印任务已完成"}
-        val note=Notification.Builder(this,SUCCESS_CHANNEL).setSmallIcon(R.drawable.logo)
+        val note=NotificationCompat.Builder(this,SUCCESS_CHANNEL).setSmallIcon(R.drawable.logo)
+            .apply{if(Build.VERSION.SDK_INT<26)setSound(Settings.System.DEFAULT_NOTIFICATION_URI)}
             .setContentTitle("打印成功").setContentText(name)
-            .setCategory(Notification.CATEGORY_STATUS).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setCategory(Notification.CATEGORY_STATUS).setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(openPanelIntent()).setAutoCancel(true)
             .apply{report.timing.duration()?.let{setSubText("耗时 $it")}}
             .build()
@@ -79,17 +82,19 @@ class PrinterService:Service(){
             return START_NOT_STICKY
         }
         val manager=getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel("printer","打印机连接",NotificationManager.IMPORTANCE_LOW))
+        if(Build.VERSION.SDK_INT>=26)manager.createNotificationChannel(
+            NotificationChannel("printer","打印机连接",NotificationManager.IMPORTANCE_LOW))
         val pending=openPanelIntent()
-        fun notification(info:PrintNotice)=Notification.Builder(this,"printer").setSmallIcon(R.drawable.logo)
+        fun notification(info:PrintNotice)=NotificationCompat.Builder(this,"printer").setSmallIcon(R.drawable.logo)
             .setContentTitle("拓竹工作台 · ${info.text}").setContentText("正在监听打印状态 · 点此返回工作台")
             .setContentIntent(pending).setCategory(Notification.CATEGORY_SERVICE)
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .apply{
                 info.percent?.let{setProgress(100,it,false)}
-                if(Build.VERSION.SDK_INT>=31)setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             }
-            .setVisibility(Notification.VISIBILITY_PRIVATE).build()
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).build()
         val initial=app.bambu.status.value.printNotice()
         try{startForeground(12,notification(initial))}catch(e:Exception){
             app.notice("后台连接启动失败，请在前台使用工作台")

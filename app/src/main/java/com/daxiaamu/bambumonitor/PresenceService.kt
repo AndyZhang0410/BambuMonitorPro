@@ -3,7 +3,9 @@ package com.daxiaamu.bambumonitor
 import android.app.*
 import android.app.admin.DeviceAdminReceiver
 import android.content.Intent
+import android.os.Build
 import android.os.PowerManager
+import androidx.core.app.NotificationCompat
 import android.util.Size
 import android.util.Log
 import android.hardware.display.DisplayManager
@@ -48,9 +50,11 @@ class PresenceService:LifecycleService() {
     override fun onCreate(){
         super.onCreate()
         val nm=getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("presence","人体检测",NotificationManager.IMPORTANCE_LOW))
+        if(Build.VERSION.SDK_INT>=26)nm.createNotificationChannel(
+            NotificationChannel("presence","人体检测",NotificationManager.IMPORTANCE_LOW))
         val pi=PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
-        val note=Notification.Builder(this,"presence").setSmallIcon(R.drawable.logo).setContentTitle("拓竹工作台")
+        val note=NotificationCompat.Builder(this,"presence").setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSmallIcon(R.drawable.logo).setContentTitle("拓竹工作台")
             .setContentText("前摄正在本机检测人体 · 点击返回工作台").setContentIntent(pi).setOngoing(true).build()
         var stage="人体检测服务启动失败"
         try {

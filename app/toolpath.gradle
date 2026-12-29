@@ -4,6 +4,7 @@ import org.gradle.process.ExecOperations
 
 abstract class CompileToolpath extends DefaultTask {
     @Inject abstract ExecOperations getExecOperations()
+    @Input abstract Property<Integer> getApiLevel()
     @Input abstract Property<String> getCompiler()
     @Input abstract Property<String> getClang()
     @InputDirectory abstract DirectoryProperty getSources()
@@ -28,7 +29,7 @@ abstract class CompileToolpath extends DefaultTask {
             }
             def triple = abi=='armeabi-v7a' ? 'armv7a-linux-androideabi' : target
             execOperations.exec {
-                commandLine clang.get(), "--target=${triple}26", '-fPIC', '-O2', '-shared',
+                commandLine clang.get(), "--target=${triple}${apiLevel.get()}", '-fPIC', '-O2', '-shared',
                     '-fvisibility=hidden', '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,max-page-size=16384',
                     '-Wl,-soname,libbambu_path.so', '-Wl,-s', new File(input,'bridge.c'), archive,
                     '-lm', '-ldl', '-llog', '-o', library
@@ -47,6 +48,7 @@ if (config.exists()) config.withInputStream { local.load(it) }
 def ndk = findProperty('rustNdk') ?: System.getenv('ANDROID_NDK_HOME') ?: local.getProperty('rustNdk') ?: new File(sdk,'ndk/28.2.13676358')
 def rustc = System.getenv('RUSTC') ?: local.getProperty('rustCompiler') ?: 'rustc'
 def buildPath = tasks.register('compileRustToolpath', CompileToolpath) {
+    apiLevel.set(android.defaultConfig.minSdk)
     compiler.set(rustc)
     clang.set("${ndk}/toolchains/llvm/prebuilt/${host}/bin/clang${exe}".toString())
     sources.set(layout.projectDirectory.dir('src/main/rust'))

@@ -49,7 +49,7 @@ internal class PanelUpdates(context:Context,private val scope:CoroutineScope,
         val scheduler=context.getSystemService(JobScheduler::class.java)
         val interval=TimeUnit.HOURS.toMillis(6)
         runCatching {
-            if(scheduler.getPendingJob(6201)?.intervalMillis!=interval){
+            if(scheduler.allPendingJobs.firstOrNull{it.id==6201}?.intervalMillis!=interval){
                 scheduler.schedule(JobInfo.Builder(6201,ComponentName(context,UpdateJob::class.java))
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPeriodic(interval).setPersisted(true).build())
             }

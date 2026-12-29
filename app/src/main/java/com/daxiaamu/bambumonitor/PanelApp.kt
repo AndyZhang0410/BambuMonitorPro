@@ -1,6 +1,7 @@
 package com.daxiaamu.bambumonitor
 
 import android.Manifest
+import androidx.core.content.ContextCompat
 import android.app.Application
 import android.app.admin.DevicePolicyManager
 import android.content.*
@@ -154,7 +155,7 @@ class PanelApp:Application() {
     }
     internal fun syncPrinterService(fromSystem:Boolean=false){
         if(!config.value.printer.ready)stopService(printerIntent)
-        else if((visible || fromSystem) && !monitoring.value)runCatching{startForegroundService(printerIntent)}
+        else if((visible || fromSystem) && !monitoring.value)runCatching{ContextCompat.startForegroundService(this,printerIntent)}
             .onFailure{notice("系统未允许后台连接")}
     }
     fun resumePanel(owner:Any){
@@ -193,7 +194,7 @@ class PanelApp:Application() {
             if(!hasCameraPermission()) {
                 cameraNote.value="缺少相机权限";return
             }
-            runCatching { startForegroundService(intent) }.onFailure { cameraNote.value="启动失败，请重新开启" }
+            runCatching { ContextCompat.startForegroundService(this,intent) }.onFailure { cameraNote.value="启动失败，请重新开启" }
         }
     }
     fun command(cmd:String,arg:String=""){

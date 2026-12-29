@@ -6,10 +6,10 @@ android {
     compileSdk 36
     defaultConfig {
         applicationId 'com.daxiaamu.bambumonitor'
-        minSdk 26
+        minSdk 23
         targetSdk 35
-        versionCode 74
-        versionName "1.4.66"
+        versionCode 75
+        versionName "1.4.67-beta1"
     }
     if (project.hasProperty('landscape')) {
         sourceSets.test.kotlin.srcDir 'src/landscape'
@@ -48,6 +48,7 @@ android {
         sourceSets.screenbench.assets.srcDir rootProject.file('build/display/assets')
     }
     compileOptions {
+        coreLibraryDesugaringEnabled true
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
@@ -59,6 +60,7 @@ if (updateHosts.toSet().size() < 5) throw new GradleException("Insufficient upda
 android.defaultConfig.buildConfigField 'String', 'UPDATE_HOSTS', '"' + updateHosts.join(',') + '"'
 
 dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
     implementation 'com.google.android.filament:filament-android:1.68.2'
     compileOnly 'io.github.libxposed:api:102.0.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
@@ -86,6 +88,7 @@ apply from: 'toolpath.gradle'
 def runners = [checkPanel: ['PanelTest','UpdateTest','FilamentTest','CardFtpsTest']]
 if (project.hasProperty('landscape')) {
     runners.checkPanel += 'LandscapeTest'
+    runners.checkMarshmallow = ['MarshmallowTest']
     runners.checkCompact = ['CompactTest']
     runners.checkOnePlus = ['OnePlusTest']
     runners.checkFindX9 = ['FindX9Test']
@@ -94,7 +97,7 @@ if (project.hasProperty('landscape')) {
 }
 runners.each { taskName, suites ->
 tasks.register(taskName, Exec) {
-    if (taskName == 'checkPanel' && project.hasProperty('landscape')) dependsOn('checkCompact','checkTablet','checkOnePlus','checkFindX9','checkUpdatePanel')
+    if (taskName == 'checkPanel' && project.hasProperty('landscape')) dependsOn('checkMarshmallow','checkCompact','checkTablet','checkOnePlus','checkFindX9','checkUpdatePanel')
     def unit = tasks.named('testDebugUnitTest').get()
     dependsOn unit.classpath, unit.testClassesDirs
     def argsFile = layout.buildDirectory.file("${taskName}-junit.args").get().asFile

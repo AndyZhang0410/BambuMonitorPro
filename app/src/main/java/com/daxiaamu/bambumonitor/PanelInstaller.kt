@@ -1,11 +1,14 @@
 package com.daxiaamu.bambumonitor
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.pm.PackageInstaller
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
-import androidx.core.content.FileProvider
+import androidx.core.app.PendingIntentCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -89,7 +92,7 @@ internal suspend fun verifiedFile(dir:File,info:ReleaseInfo,verify:(File)->Unit,
 }
 
 private val downloadLock=Mutex()
-internal suspend fun prepareInstall(context:Context,info:ReleaseInfo,progress:(Int)->Unit):Intent=
+internal suspend fun prepareInstall(context:Context,info:ReleaseInfo,progress:(Int)->Unit):File=
     withContext(Dispatchers.IO){
         downloadLock.withLock {
             val apk=verifiedFile(File(context.cacheDir,"updates"),info,{verifyIdentity(context,it,info.code)},progress){url,copy->
@@ -103,8 +106,52 @@ internal suspend fun prepareInstall(context:Context,info:ReleaseInfo,progress:(I
                 }
             }
             progress(100)
-            val uri=FileProvider.getUriForFile(context,context.packageName+".updates",apk)
-            Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            apk
         }
     }
+
+// Android 6's stock installer cannot open a FileProvider URI. Keep the APK private
+// and let PackageInstaller request the user's confirmation for this session.
+internal suspend fun installMarshmallow(context:Context,apk:File)=withContext(Dispatchers.IO){
+    check(Build.VERSION.SDK_INT==23)
+    val installer=context.packageManager.packageInstaller
+    val params=PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+    params.setAppPackageName(context.packageName)
+    params.setSize(apk.length())
+    val id=installer.createSession(params)
+    try{
+        installer.openSession(id).use { session ->
+            session.openWrite("base.apk",0,apk.length()).use { out ->
+                apk.inputStream().use { it.copyTo(out) }
+                session.fsync(out)
+            }
+            currentCoroutineContext().ensureActive()
+            val callback=PendingIntentCompat.getBroadcast(context,id,Intent(context,LegacyInstallResult::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT,true)
+            session.commit(requireNotNull(callback).intentSender)
+        }
+    }catch(e:Exception){
+        runCatching{installer.abandonSession(id)}
+        throw e
+    }
+}
+
+class LegacyInstallResult:BroadcastReceiver(){
+    @Suppress("DEPRECATION")
+    override fun onReceive(context:Context,intent:Intent){
+        if(Build.VERSION.SDK_INT!=23)return
+        val app=context.applicationContext as PanelApp
+        when(intent.getIntExtra(PackageInstaller.EXTRA_STATUS,PackageInstaller.STATUS_FAILURE)){
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirm=intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if(confirm!=null && app.visible && !app.black.value &&
+                    runCatching{context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))}.isSuccess)return
+                val id=intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID,-1)
+                if(id>=0)runCatching{context.packageManager.packageInstaller.abandonSession(id)}
+                app.notice("请回到更新页继续安装")
+            }
+            PackageInstaller.STATUS_SUCCESS,PackageInstaller.STATUS_FAILURE_ABORTED -> Unit
+            else -> app.notice("安装失败，请检查系统安装权限和剩余空间")
+        }
+    }
+}
