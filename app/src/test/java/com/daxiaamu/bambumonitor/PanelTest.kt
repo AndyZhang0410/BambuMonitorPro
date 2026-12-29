@@ -8,6 +8,29 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PanelTest {
+    @Test fun printDefaultsToModelUntilUserChangesPage(){
+        for(page in MonitorPage.entries){
+            assertEquals(MonitorPage.MODEL,MonitorPage.resolve(true,page,null))
+            assertEquals(page,MonitorPage.resolve(true,MonitorPage.PRINTER,page))
+            assertEquals(page,MonitorPage.resolve(false,page,null))
+        }
+        assertEquals(MonitorPage.PRINTER,MonitorPage.resolve(false,null,null))
+    }
+    @Test fun modelLoadingIsMonotoneAndWaitsForFirstFrame(){
+        val load=ModelLoad()
+        load.downloaded(42,0)
+        assertEquals(0,load.percent.value)
+        load.downloaded(50,100)
+        assertEquals(30,load.percent.value)
+        load.parsed(10,25)
+        assertEquals(70,load.percent.value)
+        load.downloaded(200,100)
+        assertEquals(70,load.percent.value)
+        load.uploaded(800,800)
+        assertEquals(98,load.percent.value)
+        assertEquals(85,ModelLoad(true).percent.value)
+    }
+
     private fun Report.amsUpdate(vararg units:JSONObject)=merge(json("ams" to json("ams" to JSONArray(units.toList()))))
 
     @Test fun dryerIdentityAndDeltas(){
@@ -399,6 +422,79 @@ class PanelTest {
         assertEquals(65535,indices.get(indices.limit()-1).toInt() and 65535)
     }
 
+    private fun layeredWalls():PrintModel{
+        val paths=Extrusions.allocate(24*1200)!!
+        val tops=IntArray(24)
+        for(layer in 1..24)for(x in 0 until 1200){
+            val z=paths.add(x*.15,10.0,x*.15,11.0,layer*.2,.12,.2,x%2)
+            tops[layer-1]=paths.relativeZ(z)
+        }
+        return PrintModel(paths,tops)
+    }
+
+    @Test fun advancingAndRewindingOnlyRebuildsSplitBlocks(){
+        val m=layeredWalls()
+        val g=m.paths.geometry()
+        val top=m.layerTop
+        val plan=g.Plan(top,top[2],16*1024*1024)
+        val palette=intArrayOf(0x114477,0xbbee88)
+        assertEquals(3,plan.blocks.size)
+        fun move(layer:Int,dirty:List<Int>){
+            val z=if(layer==0)-1 else top[layer-1]
+            plan.move(z)
+            assertEquals(dirty,plan.blocks.indices.filter{plan.blocks[it].dirty})
+            // A fresh mesh must match every byte, including the low Z of tall
+            // columns that had been split at a different height on a prior frame.
+            val ref=m.paths.geometry()
+            val p=ref.Plan(top,top[2],16*1024*1024)
+            p.move(z)
+            assertEquals(p.bytes,plan.bytes)
+            assertEquals(layer==24,plan.complete)
+            for((i,b) in plan.blocks.withIndex()){
+                val expected=p.blocks[i]
+                assertEquals(expected.done,b.done)
+                assertEquals(expected.count,b.count)
+                for(j in 0 until b.count step PrintGeometry.BATCH){
+                    val n=minOf(b.count-j,PrintGeometry.BATCH)
+                    assertEquals(ref.vertices(b.start+j,n,palette,false),g.vertices(b.start+j,n,palette,false))
+                }
+            }
+        }
+        move(3,listOf(0,1,2))
+        move(4,listOf(0))
+        move(4,emptyList())
+        move(8,listOf(0))
+        move(9,listOf(1))
+        move(22,listOf(1,2))
+        move(1,listOf(0,2))
+        move(0,listOf(0))
+        move(24,emptyList())
+        move(12,listOf(1))
+    }
+
+    @Test fun blockBudgetFallsBackToJoinedWalls(){
+        val m=layeredWalls()
+        val level=m.layerTop[1]
+        val ref=m.paths.geometry().apply{compact(level)}
+        val g=m.paths.geometry()
+        val p=g.Plan(m.layerTop,level,ref.vertexBytes)
+        p.move(level)
+        assertEquals(1,p.blocks.size)
+        assertEquals(ref.vertexBytes,p.bytes)
+        assertEquals(ref.printed(level),p.printedCount)
+        p.move(m.lastLevel)
+        assertTrue(p.complete)
+        val rejected=m.paths.geometry().Plan(m.layerTop,level,ref.vertexBytes-1)
+        assertThrows(IllegalStateException::class.java){rejected.move(level)}
+    }
+
+    @Test fun previewCacheKeepsOnlyInteractiveAndLiveMeshesWarm(){
+        assertEquals(6000L,PreviewCache(256).idleMs(false,false))
+        assertEquals(90000L,PreviewCache(256).idleMs(false,true))
+        assertEquals(90000L,PreviewCache(256).idleMs(true,false))
+        assertEquals(12000L,PreviewCache(128).idleMs(true,true))
+    }
+
     @Test fun previewGrille(){
         val part=parseModel(grille())!!
         assertEquals(100,part.layerTop.size)
@@ -599,6 +695,156 @@ class PanelTest {
         assertThrows(DeviceError::class.java){mediaHeader("{".toByteArray())}
     }
 
+    private suspend fun awaitPreview(condition:()->Boolean){
+        kotlinx.coroutines.withTimeout(5000){while(!condition())kotlinx.coroutines.delay(10)}
+    }
+
+    @Test fun preloadSharesDownloadAndRestoresAfterTrim()=kotlinx.coroutines.runBlocking{
+        val dir=java.nio.file.Files.createTempDirectory("task-cache").toFile()
+        val downloads=java.util.concurrent.atomic.AtomicInteger()
+        val scans=java.util.concurrent.atomic.AtomicInteger()
+        val usageGate=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val cache=PrintCache(this,dir,{_,file,_->
+            downloads.incrementAndGet()
+            file.writeText("M83\nG0 X20 Y20 Z0.2\nG1 X50 E1\n")
+            Plate(0)
+        },{_,file,_->
+            usageGate.await()
+            check(file.exists())
+            scans.incrementAndGet()
+        })
+        val r=Report("PREPARE","sample",gcodeFile="sample.gcode",connectionId=4)
+        try{
+            cache.observe(r,1,1,true)
+            awaitPreview{cache.state.value?.preview?.interactive==true}
+            val model=cache.state.value!!.preview.print
+            assertEquals(0,scans.get())
+            repeat(10){cache.observe(r.copy(state="RUNNING",layer=it,taskId="10",
+                timing=PrintTiming(start=200)),1,100L+it,true)}
+            cache.observe(r.copy(state="PAUSE"),1,200,true)
+            assertSame(model,cache.state.value!!.preview.print)
+            usageGate.complete(Unit)
+            awaitPreview{scans.get()==1}
+            awaitPreview{cache.trim();cache.state.value?.evicted==true}
+            cache.retry(cache.state.value!!.source)
+            awaitPreview{cache.state.value?.preview?.interactive==true}
+            assertNotSame(model,cache.state.value!!.preview.print)
+            assertEquals(1,downloads.get())
+            cache.observe(r.copy(state="FINISH"),1,300,false)
+            assertNull(cache.state.value)
+            awaitPreview{dir.listFiles()!!.isEmpty()}
+        }finally{cache.clear();dir.delete()}
+    }
+
+    @Test fun staleTaskCannotReplaceNewPrint()=kotlinx.coroutines.runBlocking{
+        val dir=java.nio.file.Files.createTempDirectory("task-generation").toFile()
+        val started=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gate=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val cache=PrintCache(this,dir,{source,file,_->
+            if(source.run==1L){
+                started.complete(Unit)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable){gate.await()}
+            }
+            file.writeText("M83\nG0 X20 Y20 Z0.2\nG1 X50 E1\n")
+            Plate(0,model=source.run.toString())
+        },{_,_,_->})
+        val r=Report("RUNNING","sample",connectionId=2)
+        try{
+            cache.observe(r,1,1,false)
+            started.await()
+            cache.observe(r,2,2,false)
+            awaitPreview{cache.state.value?.preview?.interactive==true}
+            gate.complete(Unit)
+            awaitPreview{dir.listFiles()!!.size==1}
+            assertEquals("2",cache.state.value!!.preview.plate!!.model)
+            assertFalse(cache.state.value!!.source.matches(r.copy(connectionId=3)))
+            assertFalse(cache.state.value!!.source.matches(r.copy(plateIndex=2)))
+            cache.observe(r.copy(state="FAILED"),2,300,false)
+            assertNull(cache.state.value)
+            awaitPreview{dir.listFiles()!!.isEmpty()}
+        }finally{gate.complete(Unit);cache.clear();dir.delete()}
+    }
+
+    @Test fun localPreviewOvertakesAnEarlyPrinterReport()=kotlinx.coroutines.runBlocking{
+        val dir=java.nio.file.Files.createTempDirectory("task-early").toFile()
+        val started=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val cache=PrintCache(this,dir,{_,_,_->
+            started.complete(Unit)
+            kotlinx.coroutines.awaitCancellation()
+        },{_,_,_->})
+        val seed=ModelPreview(Plate(0),DemoModels.sample(2))
+        val r=Report("PREPARE","sample",connectionId=2)
+        try{
+            cache.observe(r,1,0,false)
+            kotlinx.coroutines.withTimeout(5000){started.await()}
+            cache.observe(r.copy(state="RUNNING"),1,100,false,seed)
+            awaitPreview{dir.listFiles()!!.isEmpty()}
+            assertSame(seed,cache.state.value!!.preview)
+        }finally{cache.clear();dir.delete()}
+    }
+
+    @Test fun preloadedLocalPrintAndRetry()=kotlinx.coroutines.runBlocking{
+        val dir=java.nio.file.Files.createTempDirectory("task-seed").toFile()
+        val count=java.util.concurrent.atomic.AtomicInteger()
+        val cache=PrintCache(this,dir,{_,file,_->
+            if(count.incrementAndGet()==1)throw DeviceError("稍后再试")
+            file.writeText("M83\nG0 X20 Y20 Z0.2\nG1 X50 E1\n")
+            Plate(0)
+        },{_,_,_->})
+        val seed=ModelPreview(Plate(0),DemoModels.sample(1))
+        val r=Report("RUNNING","sample",connectionId=2)
+        try{
+            cache.observe(r,1,0,false,seed)
+            assertSame(seed,cache.state.value!!.preview)
+            assertEquals(0,count.get())
+            cache.observe(r.copy(name="new"),2,10,false)
+            awaitPreview{cache.state.value?.preview?.note=="稍后再试"}
+            cache.observe(r.copy(name="new"),2,900,false)
+            assertEquals(1,count.get())
+            awaitPreview{
+                cache.observe(r.copy(name="new"),2,10000,false)
+                cache.state.value?.preview?.interactive==true
+            }
+            assertEquals(2,count.get())
+            cache.clear()
+            awaitPreview{dir.listFiles()!!.isEmpty()}
+        }finally{cache.clear();dir.delete()}
+    }
+
+    @Test fun directPreviewSkipsRedundantDirectoryReads()=kotlinx.coroutines.runBlocking{
+        val cache=CardItem("/cache",true,0)
+        val file=CardItem("/cache/vase.3mf",false,350)
+        val twin=file.copy(path="/vase.3mf")
+        val calls=mutableListOf<String>()
+        val key=ModelKey("vase","ftp://cache/vase.3mf",1,"1",123L)
+        suspend fun lookup(k:ModelKey):CardItem? {
+            calls.clear()
+            return k.locate(readTaskFiles(k){dir->
+                calls.add(dir)
+                if(dir=="/")listOf(cache,twin) else listOf(file)
+            })
+        }
+        assertEquals(file,lookup(key))
+        assertEquals(listOf("/cache"),calls)
+        assertNull(lookup(key.copy(file="Metadata/plate_1.gcode")))
+        assertEquals(listOf("/","/cache"),calls)
+        assertNull(lookup(key.copy(file="/cache/missing.3mf")))
+        assertEquals(listOf("/cache","/"),calls)
+    }
+
+    @Test fun coldIndexBufferIncludesCompleteLastBatch(){
+        for(n in listOf(1,511,512,513,PrintGeometry.BATCH)){
+            val indices=PrintGeometry.indices(n).asShortBuffer()
+            assertEquals(36*n,indices.remaining())
+            for(i in 0 until n){
+                for(j in 0 until 36){
+                    val expected=indices.get(j).toInt()+8*i
+                    check((indices.get(36*i+j).toInt() and 65535)==expected)
+                }
+            }
+        }
+    }
+
     @Test fun repeatNeedsAnUnambiguousFileAndPlate(){
         val item=CardItem("/cache/支架.gcode.3mf",false,350)
         val other=item.copy(path="/支架.gcode.3mf")
@@ -729,7 +975,9 @@ class PanelTest {
                 }
             }
             val plates=Slices.read(tmp)
-            val parsed=readModel(tmp,plates[1])!!
+            val load=ModelLoad()
+            val parsed=readModel(tmp,plates[1],load)!!
+            assertEquals(85,load.percent.value)
             verifyBlueTool(parsed)
             assertNull(readModel(tmp,Plate(3)))
             assertEquals(1,parsed.paths.geometry().count)
@@ -874,6 +1122,136 @@ class PanelTest {
             assertTrue(confirmed.lamp.canToggle)
             assertEquals(initial,confirmed.receive(old,initial,9000).lamp.displayed)
         }
+    }
+    @Test fun miReauthorizationOnlyForExpiredMiCredentials(){
+        val lamp=Device(route=Route.MI)
+        val ha=Device(route=Route.HA)
+        val cfg=Config(mi="session",devices=listOf(lamp,ha))
+        assertFalse(cfg.miExpired(emptyMap()))
+        assertFalse(cfg.miExpired(mapOf(ha.key to Reading(note=AUTH_EXPIRED))))
+        assertFalse(cfg.miExpired(mapOf(lamp.key to Reading(true).failed("响应超时，请重试"))))
+        val rejected=mapOf(lamp.key to Reading(true).failed(AUTH_EXPIRED))
+        assertTrue(cfg.miExpired(rejected))
+        assertFalse(cfg.copy(mi="").miExpired(rejected))
+        assertFalse(cfg.miExpired(mapOf(lamp.key to Reading(true,note=""))))
+    }
+    @Test fun miReauthorizationReplacesOnlyTheSameAccountsSession(){
+        val lamp=Device(route=Route.MI,rule=Rule.PERSON)
+        val old=json("cUserId" to "original","serviceToken" to "old").toString()
+        val renewed=json("cUserId" to "original","serviceToken" to "new").toString()
+        val other=json("cUserId" to "other").toString()
+        val cfg=Config(mi=old,devices=listOf(lamp,Device(route=Route.HA)))
+        assertEquals(cfg.copy(mi=renewed),cfg.withMiSession(renewed))
+        assertThrows(DeviceError::class.java){cfg.withMiSession(other)}
+        assertEquals(old,cfg.mi)
+        assertEquals(other,Config().withMiSession(other).mi)
+    }
+    @Test fun cloudSwitchesMatchChannelsEvenWhenReordered(){
+        val a=Device(route=Route.MI,id="strip",si=2,pi=1)
+        val b=a.copy(key="b",pi=2)
+        val c=a.copy(key="c",si=3)
+        val d=a.copy(key="d",id="lamp")
+        val replies=readCloudSwitches(listOf(a,b,c,d)){req->
+            assertEquals(2,req.getInt("datasource"))
+            val properties=req.getJSONArray("params").objects()
+            assertEquals(4,properties.size)
+            assertTrue(properties.none{it.has("value")})
+            JSONArray().put(property(b,true).put("code",0))
+                .put(property(c,false).put("code",-1))
+                .put(property(a,false).put("code",0))
+        }
+        assertEquals(false,replies.getValue(a.key).getOrThrow())
+        assertEquals(true,replies.getValue(b.key).getOrThrow())
+        assertTrue(replies.getValue(c.key).isFailure)
+        assertTrue(replies.getValue(d.key).isFailure)
+    }
+    @Test fun externalSwitchChangesRefreshWithoutWriting()=kotlinx.coroutines.runBlocking{
+        var time=0L
+        val devices=List(9){Device(id="mi$it",route=Route.MI)}+
+            listOf(Device(route=Route.LAN),Device(route=Route.HA))
+        val meter=Device(route=Route.HA,haTemperature="sensor.temperature")
+        val cfg=Config(devices=devices+meter)
+        val states=kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String,Reading>())
+        val calls=mutableListOf<List<Device>>()
+        var on=true
+        val sync=SwitchMonitor(this,states,{time}){_,group->
+            calls+=group
+            group.associate{it.key to Result.success(on)}
+        }
+        suspend fun tick(t:Long,awake:Boolean=true){
+            time=t
+            sync.poll(cfg,awake)
+            kotlinx.coroutines.yield()
+        }
+        tick(0)
+        assertEquals(listOf(8,1,1,1),calls.map{it.size})
+        assertEquals(devices.map{it.key}.toSet(),states.value.keys)
+        assertTrue(states.value.values.all{it.displayed==true && it.canToggle})
+        on=false
+        tick(2999)
+        assertEquals(4,calls.size)
+        tick(3000)
+        assertEquals(6,calls.size)
+        for(d in devices)assertEquals(d.route==Route.MI,states.value.getValue(d.key).displayed)
+        tick(5000)
+        assertTrue(states.value.values.all{it.displayed==false && it.canToggle})
+        on=true
+        tick(20_000,false)
+        assertEquals(8,calls.size)
+        tick(21_000)
+        assertTrue(states.value.values.all{it.displayed==true})
+    }
+    @Test fun lateSwitchPollCannotRevertTapOrResurrectRemovedDevice()=kotlinx.coroutines.runBlocking{
+        val d=Device(route=Route.MI)
+        val removed=Device(route=Route.MI)
+        val cfg=Config(devices=listOf(d,removed))
+        val states=kotlinx.coroutines.flow.MutableStateFlow(cfg.devices.associate{it.key to Reading(true,note="")})
+        val gate=kotlinx.coroutines.CompletableDeferred<Unit>()
+        var requests=0
+        val sync=SwitchMonitor(this,states,{0L}){_,group->
+            requests++
+            gate.await()
+            group.associate{it.key to Result.success(true)}
+        }
+        sync.poll(cfg,true)
+        kotlinx.coroutines.yield()
+        sync.poll(cfg,true)
+        val old=states.value.getValue(d.key)
+        assertTrue(old.canToggle)
+        sync.beginWrite(d.key)
+        states.value=mapOf(d.key to old.begin(false)!!)
+        sync.retain(setOf(d.key))
+        sync.poll(cfg.copy(devices=listOf(d)),true)
+        assertFalse(states.value.getValue(d.key).canToggle)
+        sync.afterWrite(d.key,false)
+        states.value=mapOf(d.key to Reading(false,note=""))
+        gate.complete(Unit)
+        kotlinx.coroutines.yield()
+        assertEquals(1,requests)
+        assertEquals(mapOf(d.key to Reading(false,note="")),states.value)
+    }
+    @Test fun switchReadFailureRecoversAndUnconfirmedWritesStayLocked()=kotlinx.coroutines.runBlocking{
+        val d=Device(route=Route.HA)
+        val cfg=Config(devices=listOf(d))
+        var time=0L
+        val states=kotlinx.coroutines.flow.MutableStateFlow(mapOf(d.key to Reading(true,note="")))
+        val sync=SwitchMonitor(this,states,{time}){_,_->
+            if(time<7500)throw DeviceError("暂时离线")
+            mapOf(d.key to Result.success(false))
+        }
+        suspend fun poll(t:Long):Reading{
+            time=t
+            sync.poll(cfg,true)
+            kotlinx.coroutines.yield()
+            return states.value.getValue(d.key)
+        }
+        assertTrue(poll(0).canToggle)
+        assertFalse(poll(5000).canToggle)
+        sync.afterWrite(d.key,true)
+        assertFalse(poll(7499).canToggle)
+        val actual=poll(7500)
+        assertTrue(actual.canToggle)
+        assertEquals(false,actual.displayed)
     }
     @Test fun switchFeedback(){
         for(initial in listOf(false,true)){
@@ -1546,6 +1924,29 @@ class PanelTest {
         data.flip()
         return data
     }
+    @Test fun emptySceneDoesNotKeepRenewingPresence(){
+        val detector=PersonPresence()
+        val timer=PresenceTimer(0)
+        timer.frame(0,true)
+        val wall=mask{_,_->.75f}
+        for(i in 1..60){
+            val t=i*650L
+            val found=detector.detect(wall,128,128,t)!!
+            assertFalse(found)
+            assertEquals(t<30000,timer.frame(t,found))
+        }
+        assertTrue(timer.screenDue(39000,0,ScreenDelay.THIRTY_SECONDS))
+        assertTrue(detector.detect(mask{_,_->.99f},128,128,40000)!!)
+    }
+    @Test fun blankCameraChecksContrastWithRowPadding(){
+        val detector=PersonPresence()
+        val y=ByteBuffer.allocate(32*40+5).apply{position(5)}
+        for(i in 0 until 32*40)y.put(5+i,if(i%40>=32) 125 else 16)
+        assertTrue(detector.blank(y,32,32,40,1))
+        for(i in 0 until 16*40)y.put(5+i,35)
+        assertFalse(detector.blank(y,32,32,40,1))
+        assertEquals(5,y.position())
+    }
     @Test fun personAtEdgeAndCloseUp(){
         val presence=PersonPresence()
         for(edge in listOf(mask{x,_->if(x<12) .92f else 0f},mask{_,y->if(y>=100) .95f else 0f},mask{_,_->1f})){
@@ -1564,7 +1965,7 @@ class PanelTest {
         assertEquals(false,presence.detect(small,128,128,1300))
         assertEquals(true,presence.detect(small,128,128,1950))
         assertEquals(false,presence.detect(weak,128,128,8000))
-        assertEquals(true,presence.detect(weak,128,128,8650))
+        assertEquals(false,presence.detect(weak,128,128,8650))
         assertEquals(false,presence.detect(speckles,128,128,9300))
         assertEquals(false,presence.detect(weak,128,128,9950))
     }
@@ -1582,6 +1983,55 @@ class PanelTest {
         assertTrue(cfg.detect)
         assertEquals("FACE",JSONObject(cfg.encode()).getJSONArray("devices").getJSONObject(0).getString("rule"))
         assertEquals(cfg,Config.decode(cfg.encode()))
+    }
+    @Test fun newVisitSendsOnEvenWhenPanelStillSaysOn(){
+        val light=Device(route=Route.MI,rule=Rule.PERSON)
+        val timer=PresenceTimer(0)
+        val routine=Routine()
+        val stale=Reading(true,note="")
+        fun frame(at:Long,found:Boolean,state:Reading=stale)=
+            routine.next(light,at,timer.frame(at,found),timer.arrivalAt,null,state)
+        assertEquals(true,frame(1000,true))
+        routine.completed(true,true,1100)
+        // External OFF must be respected during this visit.
+        assertNull(frame(1800,true,Reading(false)))
+        assertNull(frame(2600,false))
+        assertNull(frame(3400,true))
+        assertNull(frame(4200,false))
+        assertNull(frame(5000,false))
+        // Came back before either the cloud poll or the 30-second OFF.
+        assertEquals(true,frame(5800,true))
+        routine.completed(true,true,6000)
+        assertNull(frame(6700,true))
+        assertNull(frame(35799,false))
+        assertEquals(false,frame(36700,false))
+        routine.completed(false,false,36800)
+        assertEquals(true,frame(37500,true))
+    }
+    @Test fun arrivalDuringOldOffOrReadSurvivesLateFailure(){
+        val light=Device(rule=Rule.PERSON)
+        val routine=Routine()
+        assertEquals(true,routine.next(light,1000,true,1000,null,Reading(true)))
+        routine.completed(true,true,2000)
+        assertEquals(false,routine.next(light,32000,false,1000,null,Reading(true)))
+        assertNull(routine.next(light,33000,true,33000,null,Reading(true,busy=true,pending=false)))
+        routine.completed(false,null,33500)
+        assertNull(routine.next(light,34000,true,33000,null,Reading(true,unconfirmed=true)))
+        assertEquals(true,routine.next(light,36000,true,33000,null,Reading(true)))
+        routine.completed(true,true,36500)
+        routine.manual()
+        assertNull(routine.next(light,37000,true,33000,null,Reading(false)))
+        assertNull(routine.next(light,37500,null,33000,null,Reading(false)))
+        assertEquals(true,routine.next(light,42000,true,42000,null,Reading(false)))
+    }
+    @Test fun visitsDoNotRetriggerAmsFansOrManualDevices(){
+        val fan=Device(rule=Rule.AMS,materials="PLA")
+        val routine=Routine()
+        val job=Report(state="RUNNING",tray=0,slots=listOf(Spool(0,"PLA")))
+        assertEquals(true,routine.next(fan,1000,true,1000,job,Reading(false)))
+        routine.completed(true,true,1200)
+        assertNull(routine.next(fan,7000,true,7000,job,Reading(false)))
+        assertNull(Routine().next(fan.copy(rule=Rule.MANUAL),7000,true,7000,job,Reading(false)))
     }
     @Test fun presence(){
         val p=PresenceTimer(0)

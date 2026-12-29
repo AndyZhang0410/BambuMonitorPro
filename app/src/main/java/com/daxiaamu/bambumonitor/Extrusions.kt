@@ -4,19 +4,29 @@ import kotlin.math.*
 
 // Four corners of the extrusion footprint, lower/upper Z and tool, all in 22 bytes.
 // Unsigned fixed point covers [-8, 319] mm at 5 µm, independent of the plate size.
-internal class Extrusions private constructor(count:Int) {
+internal class Extrusions private constructor(private val data:ShortArray) {
     companion object {
         private const val STEP=11
         private fun fixed(mm:Double)=((mm+8)*200).roundToInt()
-        fun allocate(count:Int):Extrusions? {
+        fun segmentLimit():Int {
             val rt=Runtime.getRuntime()
             val free=rt.maxMemory()-rt.totalMemory()+rt.freeMemory()
-            if(count !in 1..1_500_000 || free<count*STEP*2L+48L*1024*1024)return null
-            return Extrusions(count)
+            return ((free-48L*1024*1024)/(STEP*2)).coerceIn(0L,1_500_000L).toInt()
+        }
+        fun allocate(count:Int):Extrusions? {
+            if(count !in 1..segmentLimit())return null
+            return Extrusions(ShortArray(count*STEP))
+        }
+        fun decoded(packed:ShortArray,bounds:DoubleArray):Extrusions {
+            require(packed.isNotEmpty() && packed.size%STEP==0 && bounds.size==7)
+            return Extrusions(packed).apply{
+                size=packed.size
+                left=bounds[0];right=bounds[1];front=bounds[2];back=bounds[3]
+                bottom=bounds[4].toInt();top=bounds[5].toInt();firstTop=bounds[6].toInt()
+            }
         }
     }
 
-    private val data=ShortArray(count*STEP)
     private var size=0
     private var start=0
     private var lastX=Double.NaN

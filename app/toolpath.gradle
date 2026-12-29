@@ -1,0 +1,56 @@
+// The parser has no external crates. Link a small C JNI adapter with the
+// Android NDK for each supported ABI, keeping native build products out of src.
+import org.gradle.process.ExecOperations
+
+abstract class CompileToolpath extends DefaultTask {
+    @Inject abstract ExecOperations getExecOperations()
+    @Input abstract Property<String> getCompiler()
+    @Input abstract Property<String> getClang()
+    @InputDirectory abstract DirectoryProperty getSources()
+    @OutputDirectory abstract DirectoryProperty getLibs()
+
+    @TaskAction void compileAll() {
+        def targets = [
+            'arm64-v8a': 'aarch64-linux-android',
+            'armeabi-v7a': 'armv7-linux-androideabi',
+            'x86_64': 'x86_64-linux-android',
+            'x86': 'i686-linux-android'
+        ]
+        targets.each { abi, target ->
+            def archive = new File(temporaryDir, "${abi}.a")
+            def library = libs.file("${abi}/libbambu_path.so").get().asFile
+            library.parentFile.mkdirs()
+            def input = sources.get().asFile
+            execOperations.exec {
+                commandLine compiler.get(), '--edition=2021', '--target', target, '--crate-type=staticlib',
+                    '--crate-name=bambu_path', '-Copt-level=3', '-Cpanic=abort', '-Ccodegen-units=1',
+                    new File(input,'lib.rs'), '-o', archive
+            }
+            def triple = abi=='armeabi-v7a' ? 'armv7a-linux-androideabi' : target
+            execOperations.exec {
+                commandLine clang.get(), "--target=${triple}26", '-fPIC', '-O2', '-shared',
+                    '-fvisibility=hidden', '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,max-page-size=16384',
+                    '-Wl,-soname,libbambu_path.so', '-Wl,-s', new File(input,'bridge.c'), archive,
+                    '-lm', '-ldl', '-llog', '-o', library
+            }
+        }
+    }
+}
+
+def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def host = os.contains('windows') ? 'windows-x86_64' : os.contains('mac') ? 'darwin-x86_64' : 'linux-x86_64'
+def exe = os.contains('windows') ? '.exe' : ''
+def sdk = androidComponents.sdkComponents.sdkDirectory.get().asFile
+def local = new Properties()
+def config = rootProject.file('local.properties')
+if (config.exists()) config.withInputStream { local.load(it) }
+def ndk = findProperty('rustNdk') ?: System.getenv('ANDROID_NDK_HOME') ?: local.getProperty('rustNdk') ?: new File(sdk,'ndk/28.2.13676358')
+def rustc = System.getenv('RUSTC') ?: local.getProperty('rustCompiler') ?: 'rustc'
+def buildPath = tasks.register('compileRustToolpath', CompileToolpath) {
+    compiler.set(rustc)
+    clang.set("${ndk}/toolchains/llvm/prebuilt/${host}/bin/clang${exe}".toString())
+    sources.set(layout.projectDirectory.dir('src/main/rust'))
+    libs.set(layout.buildDirectory.dir('generated/rustJniLibs'))
+}
+android.sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('generated/rustJniLibs').get().asFile)
+tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn(buildPath) }

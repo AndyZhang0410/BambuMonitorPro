@@ -171,7 +171,7 @@ import androidx.compose.ui.unit.*
         }
         ScreenDelayPicker(cfg.screenDelay){ app.save(app.config.value.copy(screenDelay=it)) }
         if(showPresenceHelp)Sheet("前摄人体检测说明",{showPresenceHelp=false}){
-            Txt("前摄根据人体轮廓判断是否有人，无需露出完整面部。检测到人或触屏后重新计时。",15,White,lines=4)
+            Txt("图标显示最近一次人体检测结果。检测到人或触屏后重新计时。工作灯连续 30 秒无人后关闭。",15,White,lines=4)
             Txt("默认息屏时，屏幕全黑并降至最低亮度。靠近镜头或轻触屏幕即可唤醒。",15,White,lines=4)
             Txt("在后台和息屏时，前摄仍会检测人体并执行联动。画面只在本机分析，不保存、不上传。关闭检测即可停用前摄。",15,Muted,lines=6)
         }

@@ -112,7 +112,7 @@ internal class FilamentBook(raw:String?=null,private val save:(String)->Unit={})
             portions.all{slotFor(it)?.let(::slotUnit)==null} -> "当前任务未使用 AMS"
             else -> "本机按打印进度估算余量"
         }
-        return r.copy(slots=spools,usageNote=note)
+        return r.copy(slots=spools,usageNote=note,printRun=token)
     }
     fun planned(plan:PrintPlan,usage:List<Portion>,at:Long) {
         localPlan=plan.copy(plate=plan.plate.copy(thumb=null)) to usage

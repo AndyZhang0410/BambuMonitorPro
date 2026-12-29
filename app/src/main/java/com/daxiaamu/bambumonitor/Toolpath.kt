@@ -193,14 +193,34 @@ internal class Toolpath(private val usage:UsageScan?=null) {
     }
 }
 
-internal suspend fun readModel(file:File,plate:Plate):PrintModel?=withContext(Dispatchers.Default){
+internal fun parsePreview(job:Job?,native:Boolean=NativePath.available,open:()->InputStream):PrintModel? {
+    if(native)return open().use{NativePath(it,job).build()}
+    return Toolpath().build(job,open)
+}
+
+internal suspend fun readModel(file:File,plate:Plate,load:ModelLoad?=null):PrintModel?=withContext(Dispatchers.Default){
     val job=coroutineContext[Job]
+    fun parse(size:Long,open:()->InputStream):PrintModel? {
+        if(load==null)return parsePreview(job,open=open)
+        val native=NativePath.available
+        val total=if(native)size else size*2
+        var bytes=0L
+        return parsePreview(job,native){
+            object:java.io.FilterInputStream(open()){
+                override fun read(b:ByteArray,off:Int,len:Int):Int {
+                    val n=super.read(b,off,len)
+                    if(n>0){bytes+=n;load.parsed(bytes,total)}
+                    return n
+                }
+            }
+        }
+    }
     if(plate.number==0){
         if(file.length()>PREVIEW_BYTES)return@withContext null
-        Toolpath().build(job){file.inputStream()}
+        parse(file.length()){file.inputStream()}
     }else ZipFile(file).use{zip->
         val entry=zip.getEntry(plate.entry)?:return@use null
         if(entry.size !in 1..PREVIEW_BYTES)return@use null
-        Toolpath().build(job){zip.getInputStream(entry)}
+        parse(entry.size){zip.getInputStream(entry)}
     }
 }

@@ -1,4 +1,5 @@
 // matc -p mobile -a opengl -o app/src/main/assets/filament/spool.filamat app/src/main/materials/spool.mat
+// matc -p mobile -a vulkan -o app/src/screenbench/assets/spool-vk.filamat app/src/main/materials/spool.mat
 material {
     name : PrintedPolymer,
     shadingModel : lit,

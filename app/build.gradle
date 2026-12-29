@@ -8,8 +8,8 @@ android {
         applicationId 'com.daxiaamu.bambumonitor'
         minSdk 26
         targetSdk 35
-        versionCode 72
-        versionName "1.4.64"
+        versionCode 74
+        versionName "1.4.66"
     }
     if (project.hasProperty('landscape')) {
         sourceSets.test.kotlin.srcDir 'src/landscape'
@@ -28,6 +28,24 @@ android {
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+        if (project.hasProperty('screenBench')) {
+            screenbench {
+                initWith release
+                matchingFallbacks = ['release']
+                applicationIdSuffix '.screenbench'
+                signingConfig signingConfigs.debug
+            }
+        }
+        if (project.hasProperty('parserBench')) {
+            benchmark {
+                initWith release
+                matchingFallbacks = ['release']
+                proguardFile 'benchmark.pro'
+            }
+        }
+    }
+    if (project.hasProperty('screenBench')) {
+        sourceSets.screenbench.assets.srcDir rootProject.file('build/display/assets')
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -59,6 +77,8 @@ dependencies {
 }
 
 
+
+apply from: 'toolpath.gradle'
 
 // The Windows Java launcher reads @argfiles using the system code page.
 // Keep the test runner usable with a non-ASCII Gradle cache path.

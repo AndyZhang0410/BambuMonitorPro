@@ -276,6 +276,22 @@ private fun render(w:Int,h:Int,prefix:String) {
             shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
             val sheet=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
             check(sheet.isShowing)
+            fun checkMiEntry(label:String){
+                shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
+                val dialog=checkNotNull(composeRoot(checkNotNull(sheet.window).decorView))
+                val labels=nodes(dialog.semanticsOwner.rootSemanticsNode).flatMap{
+                    it.config.getOrNull(SemanticsProperties.Text).orEmpty().map{s->s.text}
+                }.filter{it in listOf("扫码连接米家","从米家账号选择","重新扫码登录米家")}
+                check(labels==listOf(label)){"expected $label but saw $labels"}
+            }
+            checkMiEntry("扫码连接米家")
+            app.config.value=app.config.value.copy(mi="test")
+            checkMiEntry("从米家账号选择")
+            val prior=app.readings.value
+            app.readings.value=prior+(devices[1].key to Reading(busy=true,note=AUTH_EXPIRED))
+            checkMiEntry("重新扫码登录米家")
+            app.readings.value=prior
+            checkMiEntry("从米家账号选择")
             (sheet as androidx.activity.ComponentDialog).onBackPressedDispatcher.onBackPressed()
             shadowOf(Looper.getMainLooper()).idleFor(400,TimeUnit.MILLISECONDS)
             check(!sheet.isShowing)
@@ -322,7 +338,29 @@ private fun render(w:Int,h:Int,prefix:String) {
                 progress=0,left=189,layer=0,layers=178,nozzle=193.0,bed=53.0,chamberTemp=26.0)
             app.config.value=app.config.value.copy(printer=Printer("192.168.1.2","331000000000","testtest"))
             app.bambu.status.value=Link(job,online=true,at=now())
-            click("首页");frame("p3c")
+            // Keep the fake transfer local and deterministic, even without a GPU.
+            runBlocking{app.bambu.sourceLock.lock()}
+            try{
+                val cache=app.bambu.previews
+                cache.observe(job,job.printRun,now(),false)
+                checkNotNull(cache.state.value).load.downloaded(50,100)
+                click("首页");frame("model-start")
+                // First layout starts the delayed overlay. Advance the Compose clock too.
+                repeat(4){
+                    if(!hasText("模型加载")){
+                        Thread.sleep(60)
+                        shadowOf(Looper.getMainLooper()).idleFor(300,TimeUnit.MILLISECONDS)
+                    }
+                }
+                frame("model-load")
+                checkPage("3D 模拟")
+                check(hasText("模型加载") && hasText("30%"))
+                click("上一画面")
+            }finally{
+                app.bambu.previews.clear()
+                app.bambu.sourceLock.unlock()
+            }
+            frame("p3c")
             checkPage("设备外观")
             check(hasText("P3C") && hasText(job.name) && hasText("3h 9m") && hasText("0 / 178"))
             val controls=nodes(root.semanticsOwner.rootSemanticsNode)
@@ -334,8 +372,12 @@ private fun render(w:Int,h:Int,prefix:String) {
                 check(box.width>=48*density && box.height>=48*density){"$action $box"}
             }
             app.bambu.status.value=Link(job.copy(progress=68,layer=121,left=60,nozzle=220.0,bed=55.0),online=true,at=now())
-            frame("running")
+            frame("running");checkPage("设备外观")
             check(hasText("68%") && hasText("121 / 178"))
+            app.bambu.status.value=Link(job.copy(state="PAUSE"),online=true,at=now())
+            frame("paused");checkPage("设备外观")
+            app.bambu.status.value=Link(job.copy(printRun=job.printRun+1),online=true,at=now())
+            frame("next-run");checkPage("3D 模拟")
             app.config.value=original
             controller.pause().stop().destroy()
             return
@@ -716,7 +758,7 @@ private fun render(w:Int,h:Int,prefix:String) {
                 .onBackPressedDispatcher.onBackPressed()
             frame("active-detail-back")
             click("停止");dialogClick("确认停止");frame("demo-idle")
-            click(sample.name);dialogClick("一键重打");frame("demo-repeat")
+            click(sample.name);dialogClick("一键重打");frame("demo-repeat");checkPage("3D 模拟")
             check(hasText("打印中") && hasText("0%") && hasText("螺旋花瓶.gcode.3mf"))
         }
         click("退出演示");frame("exit")

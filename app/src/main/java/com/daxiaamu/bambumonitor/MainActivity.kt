@@ -134,8 +134,14 @@ internal const val FULL_PRINTER=7
     val foreground=owner===activity.session
     val prefs=remember{app.getSharedPreferences("monitor_page",0)}
     var saved by remember(demo){mutableStateOf(if(demo)null else MonitorPage.read(prefs.getString("last",null)))}
-    val page=saved ?: if(report.printing)MonitorPage.MODEL else MonitorPage.PRINTER
+    // A new print temporarily takes priority over the idle preference. Manual
+    // choices survive pauses, late filenames, layer changes and cache retries.
+    var selected by rememberSaveable(demo,report.connectionId,report.printRun,report.printing){
+        mutableStateOf<MonitorPage?>(null)
+    }
+    val page=MonitorPage.resolve(report.printing,saved,selected)
     val selectPage:(MonitorPage)->Unit={next->
+        selected=next
         saved=next
         if(!demo)prefs.edit().putString("last",next.name).apply()
     }
@@ -158,11 +164,14 @@ internal const val FULL_PRINTER=7
     LaunchedEffect(foreground,black){if(!foreground || black)fans=false}
     if(fans)FanSheet(report,demo,link,app,{fans=false},operate)
     val mockDevices=remember(demo){DemoDevices()}
-    var sent by remember(cfg.printer,demo){mutableStateOf<SentModel?>(null)}
-    LaunchedEffect(sent){if(sent!=null){delay(120000);sent=null}}
-    val model=rememberHomeModel(app,cfg.printer,report,demo,online,
-        foreground && !black && (tab==0 || tab==FULL_PRINTER) && page==MonitorPage.MODEL,sent)
-    CompositionLocalProvider(LocalModel provides model){
+    val viewingModel=foreground && !black && (tab==0 || tab==FULL_PRINTER) && page==MonitorPage.MODEL
+    val model=rememberHomeModel(app,report,demo,online,viewingModel)
+    val prepare=foreground && !black && tab!=FILE_BROWSER && !(tab==FULL_PRINTER && viewingModel) &&
+        (!demo || viewingModel)
+    val startup=rememberPreviewStart(if((prepare || viewingModel) && model!=null && !demo)report.modelKey() else null,
+        model?.preview?.note?.endsWith("…")==true)
+    PrepareHomeFrame(model,report,prepare,viewingModel,startup)
+    CompositionLocalProvider(LocalPreviewStart provides startup,LocalModel provides model,LocalPreviewActive provides (foreground && !black)){
     Box(Modifier.fillMaxSize().safeDrawingPadding().imePadding()){
         if(tab==FULL_PRINTER) CameraPanel(app,report,lamp,online,demo,true,Modifier.fillMaxSize(),
             page,selectPage,send,go)
@@ -178,7 +187,6 @@ internal const val FULL_PRINTER=7
                     when(tab){
                         0-> Dashboard(app,report,lamp,online,link.message,demo,mockDevices,page,selectPage,send,go,
                             {go(2);adding=!demo && cfg.devices.isEmpty()},{plan->
-                                sent=null
                                 if(demo)mock=sample.copy(name=plan.item.name,progress=0,layer=1,plateIndex=plan.plate.number)
                             }){mock=sample;demo=true}
                         2-> if(demo)DemoDeviceGrid(mockDevices) else DevicesPage(app,adding){adding=it}
@@ -187,8 +195,7 @@ internal const val FULL_PRINTER=7
                             if(detail==null)SettingsPage(activity,{updateDetail=it}){tab=0}
                             else key(detail.key){UpdateDetails(activity,detail){updateDetail=null}}
                         }
-                        FILE_BROWSER-> CardPage(app,link,report,demo,foreground && !black,onHome={go(0)},header=header){plan,preview->
-                            sent=preview?.let{SentModel(plan.item,it,now())}
+                        FILE_BROWSER-> CardPage(app,link,report,demo,foreground && !black,onHome={go(0)},header=header){plan->
                             if(demo)mock=sample.copy(name=plan.item.name,progress=0,layer=1,plateIndex=plan.plate.number)
                             tab=0
                         }

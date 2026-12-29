@@ -62,7 +62,7 @@ internal fun reprintPlan(item:CardItem,plate:Plate,r:Report,original:PrintPlan?)
     return PrintPlan(item,plate,ams,mapping,original?.level ?: true,original?.timelapse ?: false)
 }
 
-private data class RepeatJob(val plan:PrintPlan,val usage:List<Portion>)
+private data class RepeatJob(val plan:PrintPlan,val usage:List<Portion>,val preview:ModelPreview?=null)
 
 private suspend fun PanelApp.prepareRepeat(r:Report,printer:Printer,progress:(String)->Unit):RepeatJob=bambu.sourceLock.withLock {
     val card=bambu.card()
@@ -105,7 +105,10 @@ private suspend fun PanelApp.prepareRepeat(r:Report,printer:Printer,progress:(St
         if(plate==null)throw DeviceError("无法确定原打印盘，请从文件中选择")
         if(last!=null && last.plate!=plate.copy(thumb=null))throw DeviceError("切片已变化，请重新选择文件")
         progress("正在核对切片用料…")
-        RepeatJob(reprintPlan(item,plate,r,last),measureUsage(tmp,plate))
+        coroutineScope {
+            val preview=async{platePreview(tmp,plate)}
+            RepeatJob(reprintPlan(item,plate,r,last),measureUsage(tmp,plate),preview.await())
+        }
     }finally{tmp.delete()}
 }
 
@@ -166,7 +169,7 @@ private suspend fun PanelApp.prepareRepeat(r:Report,printer:Printer,progress:(St
             scope.launch{
                 try{
                     if(!demo){
-                        app.bambu.startPrint(plan,printer,prepared.usage,key)
+                        app.bambu.startPrint(plan,printer,prepared.usage,key,prepared.preview)
                         app.notice("重打请求已发送，请以打印机上报为准")
                     }
                     started(plan)

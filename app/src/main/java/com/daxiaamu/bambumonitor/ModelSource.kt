@@ -1,9 +1,8 @@
 package com.daxiaamu.bambumonitor
 
 import java.io.File
-import androidx.compose.runtime.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.withLock
+import androidx.compose.runtime.*
 
 private val plateName=Regex("""(?:^|/)plate_([1-9]\d{0,2})\.gcode$""",RegexOption.IGNORE_CASE)
 private fun stem(value:String)=value.substringAfterLast('/').trim().lowercase().removeSuffix(".3mf").removeSuffix(".gcode")
@@ -51,11 +50,11 @@ internal data class ModelPreview(val plate:Plate?=null,val print:PrintModel?=nul
         return tones
     }
 }
-internal suspend fun platePreview(file:File?,plate:Plate,example:Int?=null):ModelPreview{
+internal suspend fun platePreview(file:File?,plate:Plate,example:Int?=null,load:ModelLoad?=null):ModelPreview{
     val print=try{
         when{
             example!=null -> withContext(Dispatchers.Default){DemoModels.sample(example)}
-            file!=null -> readModel(file,plate)
+            file!=null -> readModel(file,plate,load)
             else -> null
         }
     }catch(e:CancellationException){throw e}catch(_:Exception){null}
@@ -67,33 +66,17 @@ internal data class SentModel(val item:CardItem,val model:ModelPreview,val at:Lo
         (key.plate==null || key.plate==model.plate?.number || item.raw)
 }
 
-// Never choose the newest file by date. It can be an unrelated upload.
-internal suspend fun PanelApp.activePreview(key:ModelKey,report:(ModelPreview)->Unit):ModelPreview =
-    bambu.sourceLock.withLock {
-        val card=bambu.card()
-        val book=bambu.stock
-        val id=book?.runId()
-        withPlate(card,key){tmp,plate->
-            report(ModelPreview(plate,note="生成 3D…"))
-            if(book!=null && id!=null && book.needsUsage())bambu.attachUsage(book,id,key,measureUsage(tmp,plate))
-            platePreview(tmp,plate)
-        }
-    }
+internal suspend fun SdCard.taskFiles(key:ModelKey)=readTaskFiles(key){list(it)}
 
-internal suspend fun PanelApp.withPlate(card:SdCard,key:ModelKey,read:suspend (File,Plate)->ModelPreview):ModelPreview{
-    val item=key.locate(card.taskFiles(key))?:return ModelPreview(note="未匹配到文件")
-    val tmp=File.createTempFile("slice-",".tmp",cacheDir)
-    try{
-        val plates=card.download(item,tmp){}
-        val plate=key.select(plates)?:return ModelPreview(note="盘号不明确")
-        return read(tmp,plate)
-    }finally{tmp.delete()}
-}
-
-internal suspend fun SdCard.taskFiles(key:ModelKey):List<CardItem>{
-    val root=list("/")
+internal suspend fun readTaskFiles(key:ModelKey,read:suspend (String)->List<CardItem>):List<CardItem>{
+    // An exact path already wins in locate(). Avoid opening a second FTPS session
+    // to list the root on this common path. Names alone still need ambiguity checks.
+    val first=key.directory?.takeIf{plateName.find(key.path)==null}?.let{read(it)}
+    if(first!=null && first.singleOrNull{it.printable && Listing.safe(it.path) &&
+        it.path.equals("/${key.path}",true)}!=null)return first
+    val root=read("/")
     val dirs=listOfNotNull(key.directory,root.firstOrNull{it.folder && it.name.equals("cache",true)}?.path).distinct()
     val all=root.toMutableList()
-    for(dir in dirs)all+=list(dir)
+    for(dir in dirs)all+=if(dir==key.directory && first!=null)first else read(dir)
     return all
 }

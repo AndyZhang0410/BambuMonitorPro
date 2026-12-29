@@ -16,6 +16,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+internal const val AUTH_EXPIRED="授权失效，请重新连接"
 class DeviceError(val detail:String):Exception(detail)
 fun Throwable.explain()=when(this) {
     is DeviceError -> detail
@@ -27,7 +28,7 @@ val http=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
     .connectTimeout(6,TimeUnit.SECONDS).readTimeout(9,TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
 
 fun request(req:Request,client:OkHttpClient=http):String = client.newCall(req).execute().use {
-    if(!it.isSuccessful) throw DeviceError(if(it.code==401) "授权失效，请重新连接" else "请求失败 HTTP ${it.code}")
+    if(!it.isSuccessful) throw DeviceError(if(it.code==401) AUTH_EXPIRED else "请求失败 HTTP ${it.code}")
     it.body!!.string()
 }
 object Home {
@@ -59,8 +60,8 @@ object Home {
 fun property(d:Device,value:Boolean?)=json("did" to if(d.route==Route.MI) d.id else "${d.si}-${d.pi}",
     "siid" to d.si,"piid" to d.pi,"value" to value)
 
-fun readResult(arr:JSONArray,value:Boolean?):Boolean {
-    val r=arr.getJSONObject(0)
+fun readResult(arr:JSONArray,value:Boolean?)=readProperty(arr.getJSONObject(0),value)
+internal fun readProperty(r:JSONObject,value:Boolean?):Boolean {
     if(r.optInt("code",-1) !in (if(value==null) 0..0 else 0..1)) throw DeviceError("属性错误 ${r.optInt("code",-1)}，请检查 SIID / PIID")
     return value ?: when(r.opt("value")?.toString()){
         "true","1","on" -> true; "false","0","off" -> false

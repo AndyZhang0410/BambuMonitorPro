@@ -345,6 +345,8 @@ enum class MonitorPage(val description:String){
     fun turn(step:Int)=entries[(ordinal+step+entries.size)%entries.size]
     companion object {
         fun read(value:String?)=entries.firstOrNull{it.name==value}
+        fun resolve(printing:Boolean,saved:MonitorPage?,selected:MonitorPage?)=
+            if(printing)selected?:MODEL else saved?:PRINTER
     }
 }
 
@@ -377,7 +379,7 @@ enum class MonitorPage(val description:String){
             }
             MonitorPage.PRINTER -> MachineView(app,if(demo)Printer() else cfg.printer,r,lamp.displayed,Modifier.fillMaxSize())
             MonitorPage.MODEL -> {
-                if(scene!=null && scene.available)ModelView(scene,full,Modifier.fillMaxSize(),r)
+                if(scene!=null && (scene.available || scene.note.endsWith("…")))ModelView(scene,full,Modifier.fillMaxSize(),r)
                 else Column(Modifier.padding(horizontal=50.dp),horizontalAlignment=Alignment.CenterHorizontally,
                     verticalArrangement=Arrangement.spacedBy(5.dp)){
                     val text=when{

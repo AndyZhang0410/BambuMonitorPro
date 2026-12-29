@@ -60,7 +60,7 @@ class PresenceService:LifecycleService() {
             app.cameraNote.value="正在启动前摄"
             stage="人体检测模型初始化失败"
             detector=Segmentation.getClient(SelfieSegmenterOptions.Builder()
-                .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE).enableRawSizeMask().build())
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).enableRawSizeMask().build())
             stage="相机初始化失败"
             val future=ProcessCameraProvider.getInstance(this)
             val main=ContextCompat.getMainExecutor(this)
@@ -113,7 +113,9 @@ class PresenceService:LifecycleService() {
             val input=InputImage.fromMediaImage(image,frame.imageInfo.rotationDegrees)
             client.process(input).continueWith(Dispatchers.Default.asExecutor()) { task ->
                 val mask=task.result
-                person.detect(mask.buffer,mask.width,mask.height,now())
+                val y=frame.planes[0]
+                if(person.blank(y.buffer,frame.width,frame.height,y.rowStride,y.pixelStride)) false
+                else person.detect(mask.buffer,mask.width,mask.height,now())
             }.addOnCompleteListener { result ->
                 running=false;frame.close()
                 if(!done && now()-lastTry<5000 && result.isSuccessful && app.config.value.detect){
@@ -128,13 +130,10 @@ class PresenceService:LifecycleService() {
     @Suppress("DEPRECATION")
     private fun presence(found:Boolean){
         val cfg=app.config.value
-        val seen=timer.frame(lastOk,found)
-        app.person.value=seen
-        app.cameraNote.value=when {
-            seen==false || timer.screenDue(lastOk,0L,cfg.screenDelay) -> "无人"
-            seen==true -> "有人"
-            else -> "检测中"
-        }
+        app.person.value=timer.frame(lastOk,found)
+        app.arrivalAt=timer.arrivalAt
+        // Show the observation, not the automation or display grace period.
+        app.cameraNote.value=if(found) "有人" else "无人"
         if(found) {
             app.black.value=false
             if(app.asleep) {

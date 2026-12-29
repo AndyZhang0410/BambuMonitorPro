@@ -22,8 +22,15 @@ internal class PrintGeometry(
         fun indices(n:Int):ByteBuffer {
             require(n in 1..BATCH)
             val buf=ByteBuffer.allocateDirect(n*INDICES*2).order(ByteOrder.nativeOrder())
-            repeat(n){i->for(t in triangles)buf.putShort((i*8+t).toShort())}
-            buf.flip()
+            // Avoid hundreds of thousands of individual direct-buffer calls on cold ART.
+            val chunk=ShortArray(minOf(512,n)*INDICES)
+            val dst=buf.asShortBuffer()
+            for(base in 0 until n step 512){
+                var j=0
+                for(i in base until minOf(n,base+512))
+                    for(t in triangles)chunk[j++]=(i*8+t).toShort()
+                dst.put(chunk,0,j)
+            }
             return buf
         }
     }
@@ -44,14 +51,24 @@ internal class PrintGeometry(
         for(i in count-1 downTo 0)order[--cursor[at(i*11+9)]]=i*11
     }
     fun printed(level:Int)=if(level<0)0 else end[(level+first).coerceAtMost(end.lastIndex)]
-    // A direct-mapped cache is sufficient: collisions merely skip a merge.
-    // Only join identical footprints of the same tool that touch in Z. The
-    // printed/unprinted boundary is always kept, even in a straight column.
-    fun compact(level:Int){
-        val previous=IntArray(65536){-1}
-        val cut=printed(level)
-        for(j in order.indices){
+    // Each block owns a fixed range of the original Z-sorted array. Compact
+    // into the front of that range, so changing its length never shifts a neighbour.
+    class Block(val start:Int,val limit:Int){
+        var count=0
+        var done=0
+        var boundary=-1
+        var dirty=true
+        val bytes get()=count*8*STRIDE
+    }
+
+    private val previous=IntArray(65536)
+    private fun merge(block:Block,cut:Int){
+        val start=block.start
+        val limit=block.limit
+        previous.fill(-1)
+        for(j in start until limit){
             val i=order[j]
+            low[i/11]=data[i+8]
             var hash=at(i+10)
             for(k in 0..7)hash=hash*31+at(i+k)
             val bucket=(hash xor (hash ushr 16)) and 65535
@@ -64,13 +81,73 @@ internal class PrintGeometry(
             low[i/11]=low[p/11]
             order[old]=-1
         }
-        end.fill(0)
-        count=0
-        for(i in order)if(i>=0){
-            end[at(i+9)]++
-            order[count++]=i
+        var write=start
+        for(j in start until limit){
+            if(j==cut)block.done=write-start
+            val i=order[j]
+            if(i>=0)order[write++]=i
         }
+        block.count=write-start
+    }
+
+    // Keep the single-range layout for the non-cached mesh API.
+    fun compact(level:Int){
+        val block=Block(0,count)
+        merge(block,printed(level))
+        count=block.count
+        end.fill(0)
+        for(j in 0 until count)end[at(order[j]+9)]++
         for(i in 1..end.lastIndex)end[i]+=end[i-1]
+    }
+
+    inner class Plan(tops:IntArray,level:Int,budget:Int){
+        private val sorted=order.copyOf()
+        var blocks:List<Block> = buildList{
+            var start=0
+            // Avoid excessive renderables on tiny layers. Full file previews
+            // need no moving cut and keep the single, maximally merged mesh.
+            if(printed(level)<count && tops.size>8){
+                for(i in 7 until tops.lastIndex step 8){
+                    val stop=printed(tops[i])
+                    if(stop-start>=BATCH && count-stop>=BATCH){
+                        add(Block(start,stop))
+                        start=stop
+                    }
+                }
+            }
+            add(Block(start,count))
+        }
+            private set
+        var bytes=0
+            private set
+        var printedCount=0
+            private set
+        val complete get()=blocks.all{it.done==it.count}
+        private val maxBytes=budget
+
+        fun move(level:Int){
+            val cut=printed(level)
+            for(b in blocks){
+                // Fully printed and fully future have identical geometry.
+                val boundary=if(cut>b.start && cut<b.limit)cut else -1
+                b.dirty=b.count==0 || b.boundary!=boundary
+                if(b.dirty){
+                    sorted.copyInto(order,b.start,b.start,b.limit)
+                    merge(b,cut)
+                    b.boundary=boundary
+                }
+                if(boundary<0)b.done=if(cut>=b.limit)b.count else 0
+            }
+            bytes=blocks.sumOf{it.bytes}
+            if(bytes>maxBytes && blocks.size>1){
+                // Allow merging straight walls across the block edges under pressure.
+                blocks=listOf(Block(0,count))
+                move(level)
+                return
+            }
+            check(bytes<=maxBytes){"Plate exceeds vertex budget"}
+            printedCount=blocks.sumOf{it.done}
+        }
     }
 
     fun unitsPerPixel(fitWidth:Int,h:Int,yaw:Float,pitch:Float,zoom:Float):Double {
@@ -80,9 +157,13 @@ internal class PrintGeometry(
         return max(sw/(fitWidth-12),sh/(h-12))*scale/(32767.0*.96*zoom)
     }
 
-    fun vertices(start:Int,n:Int,colors:IntArray):ByteBuffer {
+    // Bound chord error to 0.11 mm and a fraction of the model span.
+    val dragTolerance get()=min(36f,scale*22f)
+
+    fun vertices(start:Int,n:Int,colors:IntArray,native:Boolean=NativePath.available):ByteBuffer {
         require(start>=0 && n in 1..BATCH && start+n<=count)
         val buf=ByteBuffer.allocateDirect(n*8*STRIDE).order(ByteOrder.nativeOrder())
+        if(native && NativeMesh.pack(data,order,low,colors,start,n,buf,cx,cy,cz,scale))return buf
         for(index in start until start+n){
             val i=order[index]
             val rgb=colors[at(i+10)]

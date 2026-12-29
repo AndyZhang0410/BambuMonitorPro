@@ -1,3 +1,11 @@
+-keep class com.daxiaamu.bambumonitor.NativeMesh { native <methods>; }
+
+# Entry points used by the Rust preview JNI bridge, including the input callback.
+-keep class com.daxiaamu.bambumonitor.NativePath {
+    private native short[] decode(int, double[], int[]);
+    private int readBlock(byte[]);
+}
+
 # ML Kit discovers these classes through manifest metadata and invokes their
 # no-arg constructors reflectively. Keeping the names alone loses the constructors.
 -keep class com.google.mlkit.** implements com.google.firebase.components.ComponentRegistrar {

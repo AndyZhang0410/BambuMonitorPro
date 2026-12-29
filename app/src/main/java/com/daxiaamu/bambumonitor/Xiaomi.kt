@@ -20,6 +20,17 @@ private fun trusted(url:String):HttpUrl {
     return u
 }
 
+internal fun Config.miExpired(readings:Map<String,Reading>)=mi.isNotBlank() &&
+    devices.any{it.route==Route.MI && readings[it.key]?.note==AUTH_EXPIRED}
+
+internal fun Config.withMiSession(session:String):Config{
+    val accountId=JSONObject(session).getString("cUserId")
+    if(accountId.isBlank())throw DeviceError("未取得米家账号信息，请重新扫码")
+    if(mi.isNotBlank() && devices.any{it.route==Route.MI} && JSONObject(mi).getString("cUserId")!=accountId)
+        throw DeviceError("与原米家账号不一致，请用原账号扫码。已保留原设备和联动。")
+    return copy(mi=session)
+}
+
 class MiLogin {
     private val deviceId=UUID.randomUUID().toString().replace("-","").take(16)
     private val jar=object:CookieJar {
@@ -32,7 +43,8 @@ class MiLogin {
         }
         override fun loadForRequest(url:HttpUrl)=cookies.filter{it.matches(url)}
     }
-    private val client=http.newBuilder().cookieJar(jar).readTimeout(125,TimeUnit.SECONDS).build()
+    // Closing the QR sheet must not cancel unrelated HA and MIoT status reads.
+    private val client=http.newBuilder().dispatcher(Dispatcher()).cookieJar(jar).readTimeout(125,TimeUnit.SECONDS).build()
     private var poll=""
     fun cancel()=client.dispatcher.cancelAll()
     private fun get(url:String):ByteArray {
@@ -103,6 +115,23 @@ internal fun cloudRequest(d:Device,value:Boolean?,fresh:Boolean):JSONObject =
         if(fresh && value==null)put("datasource",2)
     }
 
+// A bridge can expose several switches under one DID. Match the exact
+// property, since MIoT can reorder results or omit an unavailable channel.
+internal fun readCloudSwitches(group:List<Device>,get:(JSONObject)->JSONArray):Map<String,Result<Boolean>>{
+    require(group.isNotEmpty() && group.all{it.route==Route.MI && !it.isMeter})
+    val params=JSONArray()
+    for(d in group)params.put(property(d,null))
+    val rows=get(json("params" to params,"datasource" to 2)).objects()
+    return group.associate{d->
+        d.key to runCatching{
+            val row=rows.singleOrNull{
+                it.optString("did")==d.id && it.optInt("siid")==d.si && it.optInt("piid")==d.pi
+            }?:throw DeviceError("未返回该开关状态")
+            readProperty(row,null)
+        }
+    }
+}
+
 class Xiaomi(session:String) {
     private val auth=if(session.isNotBlank()) JSONObject(session) else throw DeviceError("请先扫码连接米家")
     private fun call(path:String,data:JSONObject):Any {
@@ -129,6 +158,9 @@ class Xiaomi(session:String) {
         if(result.optInt("code")!=0) throw DeviceError("米家请求失败 ${result.optInt("code")}，请检查授权")
         return result.get("result")
     }
+    internal fun switches(group:List<Device>)=
+        readCloudSwitches(group){params->call("/miotspec/prop/get",params) as JSONArray}
+
     fun climates(devices:List<Device>):Map<String,Climate> =
         readClimates(devices){params->call("/miotspec/prop/get",params) as JSONArray}
 

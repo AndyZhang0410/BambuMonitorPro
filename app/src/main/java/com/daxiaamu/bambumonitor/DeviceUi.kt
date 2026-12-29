@@ -241,6 +241,7 @@ internal fun icon(d:Device)=when {
     val link by app.bambu.status.collectAsState()
     var edit by remember { mutableStateOf<Device?>(null) }
     var route by remember { mutableStateOf<Route?>(null) }
+    var renewMi by remember(cfg.mi) { mutableStateOf(false) }
     var remove by remember { mutableStateOf<Route?>(null) }
     if(cfg.devices.isEmpty()){
         Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
@@ -259,7 +260,16 @@ internal fun icon(d:Device)=when {
         }
     }
     if(adding && route==null && remove==null && edit==null)Sheet("添加设备",{setAdding(false)}){
-        Action(if(cfg.mi.isEmpty())"扫码连接米家" else "从米家账号选择",Icons.Rounded.QrCode2,Modifier.fillMaxWidth(),filled=true){route=Route.MI}
+        val expired=renewMi || cfg.miExpired(readings)
+        val label=when{
+            cfg.mi.isEmpty()->"扫码连接米家"
+            expired->"重新扫码登录米家"
+            else->"从米家账号选择"
+        }
+        Action(label,Icons.Rounded.QrCode2,Modifier.fillMaxWidth(),filled=true){
+            renewMi=expired
+            route=Route.MI
+        }
         Hint("米家中国大陆账号，使用另一台手机扫码。设备列表与控制通过小米云端完成，需要联网。")
         Action("局域网直连",Icons.Rounded.Wifi,Modifier.fillMaxWidth()){setAdding(false);edit=Device()}
         Hint("支持本地 MIoT 开关的设备需要 IP 和 Token。")
@@ -276,11 +286,16 @@ internal fun icon(d:Device)=when {
                 app.save(if(rt==Route.HA)c.copy(haUrl="",haToken="") else c.copy(mi=""));remove=null
             }){Txt("断开",14,Red)}},dismissButton={TextButton(onClick={remove=null}){Txt("取消")}})
     }
-    route?.let { rt->Picker(app,rt,{route=null}){route=null;setAdding(false);edit=it} }
+    route?.let { rt->
+        Picker(app,rt,rt==Route.MI && renewMi,{renewMi=true},{route=null},{route=null;setAdding(false)}){
+            route=null;setAdding(false);edit=it
+        }
+    }
     edit?.let { d-> if(d.isMeter)MeterEditor(app,d){edit=null} else Editor(app,d){edit=null} }
 }
 
-@Composable fun Picker(app:PanelApp,route:Route,close:()->Unit,select:(Device)->Unit){
+@Composable private fun Picker(app:PanelApp,route:Route,refreshLogin:Boolean,expired:()->Unit,close:()->Unit,
+    reconnected:()->Unit,select:(Device)->Unit){
     val cfg by app.config.collectAsState()
     var url by remember {mutableStateOf(cfg.haUrl)}
     var token by remember {mutableStateOf(cfg.haToken)}
@@ -292,6 +307,7 @@ internal fun icon(d:Device)=when {
     var run by remember {mutableIntStateOf(if(route==Route.MI || token.isNotEmpty()) 1 else 0)}
     var busy by remember {mutableStateOf(false)}
     val mi=route==Route.MI
+    var renew by remember {mutableStateOf(refreshLogin)}
     val login=remember(run){ MiLogin() }
     DisposableEffect(login){onDispose { login.cancel() }}
     LaunchedEffect(run){
@@ -300,17 +316,29 @@ internal fun icon(d:Device)=when {
         try {
             if(mi){
                 var session=cfg.mi
-                if(session.isEmpty()){
+                val scan=renew || session.isEmpty()
+                if(scan){
                     progress="正在请求小米登录二维码…"
                     val bytes=withContext(Dispatchers.IO){ login.qr() }
                     code=BitmapFactory.decodeByteArray(bytes,0,bytes.size).asImageBitmap()
                     progress="请用另一台手机的米家 App 扫码并确认"
                     session=withContext(Dispatchers.IO){ login.finish() }
-                    if(!app.save(app.config.value.copy(mi=session)))return@LaunchedEffect
                     code=null
                 }
                 progress="正在获取米家设备…"
-                list=withContext(Dispatchers.IO){ Xiaomi(session).devices() }
+                val devices=withContext(Dispatchers.IO){ Xiaomi(session).devices() }
+                if(scan){
+                    if(!app.save(app.config.value.withMiSession(session))){
+                        progress="登录未保存，请重试"
+                        return@LaunchedEffect
+                    }
+                    if(renew){
+                        app.notice("米家已重新连接，已保留设备和联动")
+                        reconnected()
+                        return@LaunchedEffect
+                    }
+                }
+                list=devices
             }else{
                 progress="正在读取 HA 实体…"
                 val c=cfg.copy(haUrl=url,haToken=token)
@@ -321,19 +349,30 @@ internal fun icon(d:Device)=when {
             }
             progress=if(list.isEmpty())"没有找到可用设备" else "选择需要添加的设备"
         } catch(e:CancellationException){throw e}
-        catch(e:Exception){progress=e.explain();code=null}
+        catch(e:Exception){
+            progress=e.explain()
+            code=null
+            if(mi && !renew && cfg.mi.isNotBlank() && progress==AUTH_EXPIRED)expired()
+        }
         finally {busy=false}
     }
-    Sheet(route.label,close){
+    Sheet(if(renew)"用原米家账号扫码 · 保留设备和联动" else route.label,close){
         if(!mi && cfg.haUrl.isBlank()){
             Field("服务器地址，含 http(s) 和端口",url){if(!busy)url=it.trim()}
             Field("长期访问令牌",token,true){if(!busy)token=it.trim()}
             Hint("推荐 HTTPS。仅允许在可信私网 IP 使用明文 HTTP，如 http://192.168.1.10:8123。HTTP 会明文发送令牌。")
         }
-        code?.let { Image(it,"小米登录二维码",Modifier.size(240.dp).align(Alignment.CenterHorizontally).background(Color.White).padding(8.dp)) }
+        code?.let { Image(it,"小米登录二维码",Modifier.size(208.dp).align(Alignment.CenterHorizontally).background(Color.White).padding(8.dp)) }
         if(progress.isNotBlank())Txt(progress,14,if(busy || list.isNotEmpty())Mint else Amber,lines=3)
         if(busy && code==null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if(!busy && list.isEmpty()) Action(if(run==0)"连接并读取" else "重试",Icons.Rounded.Refresh,Modifier.fillMaxWidth(),enabled=mi || Home.valid(url) && token.isNotEmpty()){run++}
+        if(!busy && list.isEmpty()){
+            if(mi && cfg.mi.isNotBlank() && !renew && progress==AUTH_EXPIRED){
+                Action("重新扫码登录米家",Icons.Rounded.QrCode2,Modifier.fillMaxWidth(),filled=true){renew=true;run++}
+            }else{
+                Action(if(run==0)"连接并读取" else if(renew)"重新获取二维码" else "重试",Icons.Rounded.Refresh,
+                    Modifier.fillMaxWidth(),enabled=mi || Home.valid(url) && token.isNotEmpty()){run++}
+            }
+        }
         if(list.isNotEmpty()){
             val meters=remember(list){list.filter{it.isMeter}}
             var onlyMeters by remember{mutableStateOf(false)}

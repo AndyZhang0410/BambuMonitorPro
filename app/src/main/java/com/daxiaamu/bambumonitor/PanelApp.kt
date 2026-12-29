@@ -56,22 +56,55 @@ data class Reading(val on:Boolean?=null,val busy:Boolean=false,val note:String="
     }
     internal fun failed(reason:String)=Reading(on=on,note=reason,unconfirmed=true)
 }
-private class Routine {
-    val engine=Automation()
-    var last:Boolean?=null
+internal class Routine {
+    private val engine=Automation()
+    private var last:Boolean?=null
+    private var retry=0L
+    private var lastDesired:Boolean?=null
+    private var lastArrival=0L
     var nextRead=0L
-    var retry=0L
-    var lastDesired:Boolean?=null
+
+    fun next(d:Device,at:Long,person:Boolean?,arrivalAt:Long,report:Report?,state:Reading?):Boolean?{
+        val desired=engine.decide(d,at,person,report)?:return null
+        // A new visit must send an explicit ON even if the cached reading and
+        // the last acknowledged command both say ON. Never fight an external
+        // override by reasserting the same target on every poll.
+        if(desired!=lastDesired || (d.rule==Rule.PERSON && desired && arrivalAt!=lastArrival)){
+            if(d.rule==Rule.PERSON)last=null
+            lastArrival=arrivalAt
+            lastDesired=desired
+            retry=0L
+        }
+        if(state?.busy==true || state?.unconfirmed==true || at<retry || desired==last)return null
+        return desired
+    }
+    fun manual(){last=lastDesired}
+    fun completed(value:Boolean,actual:Boolean?,at:Long){
+        // An old OFF response must not postpone an arrival queued during it.
+        if(value!=lastDesired)return
+        if(actual==value){last=value;retry=0L}
+        else retry=at+if(actual==null)30_000L else 15_000L
+    }
 }
 class PanelApp:Application() {
     val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
     internal val updates by lazy { PanelUpdates(this,scope) }
     val config=MutableStateFlow(Config())
     val readings=MutableStateFlow(mapOf<String,Reading>())
+    private val switches=SwitchMonitor(scope,readings)
     val person=MutableStateFlow<Boolean?>(null)
+    internal var arrivalAt=0L
     val cameraNote=MutableStateFlow("未启用")
     val black=MutableStateFlow(false)
-    val bambu by lazy { Bambu(this,scope) }
+    private val connection=lazy { Bambu(this,scope) }
+    val bambu by connection
+
+    @Suppress("DEPRECATION","OVERRIDE_DEPRECATION")
+    override fun onTrimMemory(level:Int){
+        super.onTrimMemory(level)
+        if(connection.isInitialized() && (level==TRIM_MEMORY_RUNNING_CRITICAL || level>=TRIM_MEMORY_BACKGROUND))
+            bambu.previews.trim()
+    }
     internal val photo by lazy { printerPhoto(resources) }
     private val vault by lazy { Vault(this) }
     private val routines=mutableMapOf<String,Routine>()
@@ -111,6 +144,7 @@ class PanelApp:Application() {
             Route.LAN -> true
         } && !(it.rule==Rule.AMS && next.printer!=old.printer) }.map { it.key }.toSet()
         routines.keys.retainAll(unchanged)
+        switches.retain(unchanged)
         readings.value=readings.value.filterKeys { it in unchanged }
         config.value=next
         if(active) bambu.connect(next.printer)
@@ -179,16 +213,10 @@ class PanelApp:Application() {
                 if(now()>=r.nextRead && readings.value[d.key]?.busy!=true)due+=d
                 return@forEach
             }
-            val desired=r.engine.decide(d,now(),person.value,report)
-            if(desired!=null && desired!=r.lastDesired) {
-                r.retry=0L
-                r.lastDesired=desired
-            }
-            if(readings.value[d.key]?.busy==true) return@forEach
-            if(desired!=null && desired!=r.last && now()>=r.retry && readings.value[d.key]?.unconfirmed!=true) {
-                sync(d,desired,true)
-            } else if(now()>=r.nextRead) sync(d)
+            val desired=r.next(d,now(),person.value,arrivalAt,report,readings.value[d.key])
+            if(desired!=null)sync(d,desired,true)
         }
+        switches.poll(config.value,visible && !black.value && !asleep)
         if(due.isNotEmpty())syncMeters(due)
     }
     private fun syncMeters(devices:List<Device>){
@@ -221,49 +249,43 @@ class PanelApp:Application() {
     fun sync(d:Device,value:Boolean?=null,automatic:Boolean=false) {
         val cfg=config.value
         if(d !in cfg.devices) return
-        if(d.isMeter){
-            if(value==null)syncMeters(listOf(d))
+        if(value==null){
+            if(d.isMeter)syncMeters(listOf(d)) else switches.poll(cfg,awake=true,manual=d)
             return
         }
+        if(d.isMeter)return
         val r=routines.getOrPut(d.key){ Routine() }
         val old=readings.value[d.key]?:Reading()
-        if(!automatic && value!=null && (!old.canToggle || old.on==value))return
+        if(!automatic && (!old.canToggle || old.on==value))return
         val started=old.begin(value) ?: return
-        if(!automatic && value!=null) r.last=r.lastDesired
+        if(!automatic)r.manual()
+        switches.beginWrite(d.key)
         fun show(v:Reading) { readings.value=readings.value+(d.key to v) }
         show(started)
         scope.launch {
             val result=runCatching { withContext(Dispatchers.IO){
                 fun read()=if(d.route==Route.MI) Xiaomi(cfg.mi).state(d,null,fresh=true) else operate(cfg,d)
-                if(value==null){
-                    if(old.unconfirmed)read() else operate(cfg,d)
-                } else {
-                    val result=operate(cfg,d,value)
-                    val first=if(d.route==Route.HA)result else {
-                        delay(800)
-                        read()
-                    }
-                    if(first==value)first else {
-                        // A slow gateway may still report the pre-command state.
-                        delay(1200)
-                        read()
-                    }
+                val result=operate(cfg,d,value)
+                val first=if(d.route==Route.HA)result else {
+                    delay(800)
+                    read()
+                }
+                if(first==value)first else {
+                    // A slow gateway may still report the pre-command state.
+                    delay(1200)
+                    read()
                 }
             } }
             if(routines[d.key]!==r) return@launch
-            r.nextRead=now()+if(d.route==Route.MI) 60000 else 20000
+            switches.afterWrite(d.key,result.isFailure)
+            if(automatic)r.completed(value,result.getOrNull(),now())
             result.onSuccess { state ->
-                if(value!=null && state!=value) {
+                if(state!=value) {
                     show(Reading(state,note="设备仍为"+if(state)"开启" else "关闭"))
-                    r.retry=now()+15000
                 } else {
-                    if(automatic) r.last=value
-                    r.retry=0
                     show(Reading(state,note=""))
                 }
             }.onFailure {
-                r.retry=now()+30000
-                if(value!=null)r.nextRead=now()+2500
                 show(old.failed(it.explain()))
             }
         }

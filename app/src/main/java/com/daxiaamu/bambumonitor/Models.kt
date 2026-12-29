@@ -150,7 +150,8 @@ data class Report(
     val chamberTemp:Double?=null,val amsTemps:Map<Int,Double> = emptyMap(),
     val kind:PrinterKind?=null,val rack:Rack?=null,val connectionId:Int=0,
     val printStage:Int?=null,
-    val dryers:Map<Int,AmsDryer> = emptyMap()
+    val dryers:Map<Int,AmsDryer> = emptyMap(),
+    val printRun:Long=0
 ) {
     val amsUnits get()=(listOfNotNull(rack?.unit)+slots.mapNotNull{slotUnit(it.number)}+amsHumidity.keys+amsTemps.keys+dryers.keys).distinct().ifEmpty{listOf(0)}
     val activeAms get()=tray?.let(::slotUnit) ?: amsUnits.first()
@@ -320,12 +321,22 @@ internal fun JSONObject.chamberLight():Boolean? = when(
 
 class PresenceTimer(private var last:Long) {
     private var person:Boolean? = null
+    // The 30 s off delay can span several visits. Two consecutive negative
+    // frames re-arm the next arrival without reacting to a single missed frame.
+    private var misses=0
+    var arrivalAt=0L
+        private set
     // Touch extends screen time only. The person automation keeps its 30-second delay.
     fun screenDue(now:Long,touched:Long,delay:ScreenDelay)=now-maxOf(last,touched)>=delay.millis
 
     fun frame(now:Long,found:Boolean):Boolean? {
-        if(found) { last=now; person=true }
-        else if(now-last>=30_000) person=false
+        if(found){
+            if(person!=true || misses>=2)arrivalAt=now
+            last=now; person=true; misses=0
+        }else{
+            misses=minOf(2,misses+1)
+            if(now-last>=30_000)person=false
+        }
         return person
     }
 }

@@ -35,7 +35,7 @@ internal fun Throwable.cardError()=when(this){
     else->"无法读取切片信息，请检查文件格式"
 }
 @Composable internal fun CardPage(app:PanelApp,link:Link,r:Report,demo:Boolean,visible:Boolean,onHome:()->Unit,
-    header:@Composable (@Composable ()->Unit)->Unit,started:(PrintPlan,ModelPreview?)->Unit){
+    header:@Composable (@Composable ()->Unit)->Unit,started:(PrintPlan)->Unit){
     val config by app.config.collectAsState()
     val printer=config.printer
     val online=demo || link.online
@@ -152,6 +152,8 @@ internal fun Throwable.cardError()=when(this){
         finally{if(isActive)loading=false;tmp?.delete()}
     }
     val item=selected
+    val startup=rememberPreviewStart(item?.takeIf{visible && online && !demo},
+        loading || (item?.raw==true && slice==null && message.isEmpty()))
     val browsing=item==null && (snapshot?.size?:0)>0
     header {
         PanelBack(if(item==null && dir=="/")"返回首页" else "返回目录",enabled=!sending){up()}
@@ -211,8 +213,10 @@ internal fun Throwable.cardError()=when(this){
                 }
             }
         }else if(plates.isNotEmpty()){
-            key(item,plates){
-                PlateView(item,plates,r,reason,sending,slice,demo,{preview=it}){confirm=it}
+            CompositionLocalProvider(LocalPreviewStart provides startup){
+                key(item,plates){
+                    PlateView(item,plates,r,reason,sending,slice,demo,{preview=it}){confirm=it}
+                }
             }
         }
     }
@@ -239,10 +243,10 @@ internal fun Throwable.cardError()=when(this){
                     sending=true
                     scope.launch{
                         try{
-                            if(!demo)app.bambu.startPrint(plan,printer,measureUsage(slice,plan.plate))
+                            if(!demo)app.bambu.startPrint(plan,printer,measureUsage(slice,plan.plate),preview=preview)
                             confirm=null
                             if(!demo)app.notice("打印请求已发送，请以打印机上报为准")
-                            started(plan,preview?.takeIf{it.plate==plan.plate})
+                            started(plan)
                         }catch(e:CancellationException){throw e}
                         catch(e:Exception){confirm=null;app.notice(if(e is DeviceError)e.detail else "发送异常，请核对打印机状态，勿重复开打")}
                         finally{sending=false}

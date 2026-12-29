@@ -110,9 +110,43 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
     private val stockPrefs=context.getSharedPreferences("ams_inventory",0)
     @Volatile internal var stock:FilamentBook?=null
         private set
-    private var pendingUsage:Job?=null
-    private var nextAttempt=0L
-    private var lastUsageRun=-1L
+    @Volatile private var sentPreview:SentModel?=null
+    internal val previews=PrintCache(scope,java.io.File(context.cacheDir,"current-print"),
+        download={source,file,load->sourceLock.withLock{
+            val device=printer
+            val book=stock
+            if(book?.runId()!=source.run || !source.matches(status.value.report))
+                throw DeviceError("打印任务已变化")
+            val key=source.key
+            val confirmed=book.confirmedPlan?.takeIf{key.matches(it.item) &&
+                (key.plate==null || it.plate.number==key.plate || it.item.raw)}
+            val plates=if(confirmed?.item?.internalStorage==true){
+                withHistory(device){download(confirmed.item,file){load.downloaded(it,confirmed.item.size)}}
+            }else{
+                val card=card()
+                val items=if(confirmed==null)card.taskFiles(key) else emptyList()
+                val item=confirmed?.item ?: key.locate(items)
+                when{
+                    item!=null -> card.download(item,file){load.downloaded(it,item.size)}
+                    items.any{it.printable && key.matches(it)} -> throw DeviceError("无法确定同名文件")
+                    status.value.report.rack!=null || device.kind==null -> withHistory(device){
+                        val original=key.reprintFile(list())?:throw DeviceError("未匹配到文件")
+                        download(original,file){load.downloaded(it,original.size)}
+                    }
+                    else -> throw DeviceError("未匹配到文件")
+                }
+            }
+            (if(confirmed!=null)plates.singleOrNull{it.number==confirmed.plate.number} else key.select(plates))
+                ?:throw DeviceError("盘号不明确")
+        }},
+        usage={source,file,plate->
+            val book=stock
+            if(book!=null && book.runId()==source.run && book.needsUsage()){
+                val portions=measureUsage(file,plate)
+                currentCoroutineContext().ensureActive()
+                if(source.matches(status.value.report))attachUsage(book,source.run,source.key,portions)
+            }
+        })
     private val records=context.getSharedPreferences("print_times",0)
     private val pins=context.getSharedPreferences("printer_certs",0)
     @Volatile private var current: MqttClient?=null
@@ -149,7 +183,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
     }
     fun disconnect(){
         generation++;worker?.cancel();worker=null; current=null; camera(false)
-        pendingUsage?.cancel();pendingUsage=null;nextAttempt=0L;stock=null
+        previews.clear();sentPreview=null;stock=null
         directories.clear()
         status.value=Link()
     }
@@ -245,13 +279,13 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                                 book.observe(report,receivedAt)
                                 val decorated=book.decorate(report)
                                 status.update { old -> if(g==generation)old.receive(decorated,light,receivedAt,fanUpdate) else old }
-                                if(book.runId()!=lastUsageRun){
-                                    pendingUsage?.cancel()
-                                    lastUsageRun=book.runId()
-                                    nextAttempt=0
+                                if(g==generation && stock===book){
+                                    val candidate=sentPreview
+                                    val seed=candidate?.takeIf{report.printing && book.confirmedPlan?.item==it.item &&
+                                        it.matches(report.modelKey(),receivedAt)}
+                                    previews.observe(report,book.runId(),receivedAt,book.needsUsage(),seed?.model)
+                                    if(seed!=null || candidate!=null && receivedAt-candidate.at>120000)sentPreview=null
                                 }
-                                if(book.needsUsage() && now()>=nextAttempt && pendingUsage?.isActive!=true)
-                                    retrieveUsage(book,report.modelKey(),c)
                             }
                         }
                         if(now()-(if(last==0L) start else last)>35000) break
@@ -434,23 +468,6 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             throw e
         }finally{sending.set(false)}
     }
-    private fun retrieveUsage(book:FilamentBook,key:ModelKey,device:Printer){
-        val id=book.runId()
-        nextAttempt=now()+60_000
-        pendingUsage=scope.launch(Dispatchers.IO){
-            delay(2200)
-            try{
-                sourceLock.withLock {
-                    if(stock!==book || book.runId()!=id || !book.needsUsage() || printer!=device)return@withLock
-                    val card=SdCard(device,tls(device,990))
-                    (context as PanelApp).withPlate(card,key){file,plate->
-                        attachUsage(book,id,key,measureUsage(file,plate))
-                        ModelPreview()
-                    }
-                }
-            }catch(e:CancellationException){throw e}catch(_:Exception){ /* Retry while the same print is active. */ }
-        }
-    }
     internal fun attachUsage(book:FilamentBook,id:Long,key:ModelKey,usage:List<Portion>){
         synchronized(book){
             val currentReport=status.value.report
@@ -510,7 +527,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
         p.requireCard(current?.isConnected==true && status.value.online)
         return SdCard(p,tls(p,990))
     }
-    internal suspend fun startPrint(plan:PrintPlan,expected:Printer,usage:List<Portion>,original:ReprintKey?=null)=withContext(Dispatchers.IO){
+    internal suspend fun startPrint(plan:PrintPlan,expected:Printer,usage:List<Portion>,original:ReprintKey?=null,preview:ModelPreview?=null)=withContext(Dispatchers.IO){
         val session=current ?: throw DeviceError("请先连接打印机")
         if(!expected.canStartFile)throw DeviceError("请先连接打印机")
         if(expected!=printer || !sending.compareAndSet(false,true))throw DeviceError("连接或操作状态变化，请重试")
@@ -529,7 +546,12 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             val payload=plan.packet(link.report,Commands.next(),original)
             manualUntil.value=t+30000L
             session.publish("device/${expected.serial}/request",payload.toByteArray(),0,false)
-            stock?.let{book->synchronized(book){if(printer==expected && session===current)book.planned(plan,usage,t)}}
+            stock?.let{book->synchronized(book){
+                if(printer==expected && session===current){
+                    book.planned(plan,usage,t)
+                    sentPreview=preview?.takeIf{it.interactive && it.plate==plan.plate}?.let{SentModel(plan.item,it,t)}
+                }
+            }}
         }finally{sending.set(false)}
     }
     fun camera(show:Boolean){
