@@ -1,0 +1,23 @@
+{
+  "changelog": "## Android 6.0 兼容性测试\r\n\r\n- 最低系统版本从 Android 8.0 调整为 Android 6.0（API 23）。同一个 APK 支持 ARM 和 x86 的 32 位、64 位设备。\r\n- 适配 Android 6.0、7.x 的常驻监控通知、打印完成提示音和后台更新检查。\r\n- 适配 Android 6.0 的应用内更新安装流程，安装前仍需系统确认。\r\n\r\n本版已通过自动化测试，尚未在 Android 6.0 真机上验证。建议重点测试打印机连接、存储卡读取、前摄人体检测及长时间运行。低内存设备或不支持 OpenGL ES 3.0 的设备不启用交互式 3D 渲染，有内嵌缩略图时显示缩略图。\r\n\r\n本次为预发布版，正式版用户不会收到此版本的更新提示。参与测试请下载下方 APK。如需反馈，请在 [Issues](https://github.com/daxiaamu/BambuMonitorPro/issues) 中注明手机型号、系统版本、打印机型号和复现步骤，并遮挡访问码等个人信息。\r\n",
+  "channel": "beta",
+  "maxForcedVersionCode": 0,
+  "policyRevision": 75000,
+  "publishedAt": "2026-12-29T21:41:34Z",
+  "schemaVersion": 1,
+  "sha256": "bccca6e1f885303b58c5835e56dbdef10d25edd1d33631d87d70c335596561dc",
+  "size": 32120071,
+  "urls": [
+    "https://v6.gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://v6.gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://gh-proxy.org/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://gh-proxy.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://gh.monlor.com/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://gh.3w.pm/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://ghproxy.vip/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://ghproxy.net/https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk",
+    "https://github.com/daxiaamu/BambuMonitorPro/releases/download/v1.4.67-beta1/BambuMonitorPro-1.4.67-beta1.apk"
+  ],
+  "versionCode": 75,
+  "versionName": "1.4.67-beta1"
+}

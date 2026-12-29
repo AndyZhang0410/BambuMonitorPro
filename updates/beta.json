@@ -1,0 +1,8 @@
+{
+  "channel": "beta",
+  "expiresAt": "2027-12-29T21:42:17+00:00",
+  "manifest": "updates/manifests/75000-f0b8c61aaa50729271e5e7955e9e0b3735ba06a26486c2b7543ae84b7cdc3dfe.json",
+  "policyRevision": 75000,
+  "schemaVersion": 1,
+  "sha256": "f0b8c61aaa50729271e5e7955e9e0b3735ba06a26486c2b7543ae84b7cdc3dfe"
+}
