@@ -139,6 +139,7 @@ import androidx.compose.ui.unit.*
         }
     }
     UpdateCard(activity,showUpdate)
+    CloudSettingsPanel(app)
     if(showConnectionHelp)Sheet("连接说明",{showConnectionHelp=false}){
         Hint("在打印机的 WLAN 设置里查看 8 位访问码。首次连接请使用可信网络。")
     }
@@ -164,12 +165,20 @@ import androidx.compose.ui.unit.*
     }) {
     Tile(Modifier.fillMaxWidth()){
         var showPresenceHelp by remember { mutableStateOf(false) }
+        var showPreviewHelp by remember { mutableStateOf(false) }
         SwitchRow("前摄人体检测",cfg.detect,onHelp={showPresenceHelp=true}){on->
             if(on && !app.hasCameraPermission())
                 permission.launch(Manifest.permission.CAMERA)
             else app.save(cfg.copy(detect=on))
         }
         ScreenDelayPicker(cfg.screenDelay){ app.save(app.config.value.copy(screenDelay=it)) }
+        SwitchRow("增强模型预览",cfg.enhancedPreview,onHelp={showPreviewHelp=true}){
+            app.save(app.config.value.copy(enhancedPreview=it))
+        }
+        if(showPreviewHelp)Sheet("增强模型预览说明",{showPreviewHelp=false}){
+            Txt("根据系统分配给应用的内存自动调整预览上限。开启后使用大堆额度，可加载更大模型，但内存不足时仍会回退到切片图。",15,White,lines=5)
+            Txt("当前设备：普通堆 ${PreviewBudget.from(app,false).segments/10000} 万段，增强后 ${PreviewBudget.from(app,true).segments/10000} 万段。物理运行内存不等于应用可用堆。",14,Muted,lines=4)
+        }
         if(showPresenceHelp)Sheet("前摄人体检测说明",{showPresenceHelp=false}){
             Txt("前摄根据人体轮廓判断是否有人，无需露出完整面部。检测到人或触屏后重新计时。",15,White,lines=4)
             Txt("默认息屏时，屏幕全黑并降至最低亮度。靠近镜头或轻触屏幕即可唤醒。",15,White,lines=4)

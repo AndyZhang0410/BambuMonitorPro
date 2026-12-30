@@ -72,7 +72,10 @@ class PanelApp:Application() {
     val cameraNote=MutableStateFlow("未启用")
     val black=MutableStateFlow(false)
     val bambu by lazy { Bambu(this,scope) }
+    internal val cloud by lazy { CloudFilamentSync(this) }
     internal val photo by lazy { printerPhoto(resources) }
+    internal val previewCache by lazy { PreviewCache(java.io.File(filesDir,"preview-cache"),PreviewRuntime.limits.cacheBytes) }
+    internal val previewRender by lazy { PreviewRenderStore(this) }
     private val vault by lazy { Vault(this) }
     private val routines=mutableMapOf<String,Routine>()
     private val intent get()=Intent(this,PresenceService::class.java)
@@ -94,6 +97,7 @@ class PanelApp:Application() {
         super.onCreate()
         scope.launch(Dispatchers.Default){photo}
         config.value=runCatching { vault.load() }.getOrElse { notice("本机密钥不可用，请重新配置");Config() }
+        PreviewRuntime.configure(this,config.value.enhancedPreview)
         scope.launch {
             while(isActive){
                 if(active) tick()
@@ -113,7 +117,9 @@ class PanelApp:Application() {
         routines.keys.retainAll(unchanged)
         readings.value=readings.value.filterKeys { it in unchanged }
         config.value=next
-        if(active) bambu.connect(next.printer)
+        PreviewRuntime.configure(this,next.enhancedPreview)
+        if(next.enhancedPreview!=old.enhancedPreview)scope.launch{previewRender.reset()}
+        if(active && next.printer!=old.printer)bambu.connect(next.printer)
         if(next.printer!=old.printer)syncPrinterService()
         if(next.detect!=old.detect) sensor()
         return true

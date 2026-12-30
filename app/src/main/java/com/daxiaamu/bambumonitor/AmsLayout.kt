@@ -47,6 +47,7 @@ internal fun slotIndex(n:Int):Int=when(n){
 internal fun unitName(unit:Int)=when(unit){
     in 0..3 -> ('A'+unit).toString()
     16 -> "AMS Lite"
+    254 -> "外置"
     in 128..135 -> "HT-"+('A'+(unit-128))
     else -> Rack.forUnit(unit)?.title ?: "AMS $unit"
 }
@@ -63,6 +64,7 @@ internal fun slotName(n:Int):String {
 }
 
 internal fun Report.unitSlots(unit:Int):List<Int> {
+    if(unit==254)return if(slots.any{it.number==254})listOf(254) else emptyList()
     val reported=slots.filter{slotUnit(it.number)==unit}.map{it.number}
     val count=Rack.forUnit(unit)?.count ?: if(unit in 0..3)4 else 0
     return (List(count){slotNumber(unit,it)}+reported).distinct().sortedBy(::slotIndex)
@@ -88,6 +90,7 @@ internal fun Report.reportedTray(p:JSONObject,ams:JSONObject?,layout:Rack?,spool
     if(raw>255)return wireSlot(raw)
     if(layout!=null && raw in 0 until layout.count)return layout.base+raw
     if(raw in 0..3 && spools.none{it.number==raw} && spools.any{it.number==24+raw})return 24+raw
+    if(raw==254)return 254
     if(raw in 0..253 && spools.none{it.number==raw}){
         spools.singleOrNull{slotIndex(it.number)==raw && it.number>255}?.let{return it.number}
     }

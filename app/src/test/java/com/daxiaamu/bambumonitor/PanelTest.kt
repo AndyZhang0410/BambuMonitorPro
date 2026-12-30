@@ -84,7 +84,8 @@ class PanelTest {
             assertTrue(runCatching{Manual.Dry(0,t,h)}.isFailure)
         assertTrue(runCatching{Manual.Dry(128,45,4)}.isFailure)
         val old=Report(state="IDLE",tray=255,amsState=0).amsUpdate(json("id" to 0,"info" to "03","dry_time" to 0))
-        assertNotNull(Manual.Dry(0,45,4).blocked(old))
+        assertEquals("当前打印机或 AMS 固件未开放远程烘干，请在打印机屏幕操作",
+            Manual.Dry(0,45,4).blocked(old))
         val active=old.amsUpdate(json("id" to 0,"dry_time" to 50))
         assertEquals("烘干中 50m",active.dryers.getValue(0).label)
         assertNotNull(Manual.Dry(0).blocked(active))
@@ -1191,6 +1192,24 @@ class PanelTest {
         assertEquals(51208,Listing.passive("227 Entering Passive Mode (192,168,1,2,200,8)."))
         assertTrue(runCatching{Listing.passive("227 (1,2,3,4,0,22)")}.isFailure)
     }
+    @Test fun sliceFilenamesAreRecoveredFromProjectSettings(){
+        val f=java.io.File.createTempFile("panelslice2",".3mf")
+        try{
+            java.util.zip.ZipOutputStream(f.outputStream()).use{zip->
+                fun entry(name:String,body:String){
+                    zip.putNextEntry(java.util.zip.ZipEntry("Metadata/"+name))
+                    zip.write(body.toByteArray());zip.closeEntry()
+                }
+                entry("plate_1.gcode","; test")
+                entry("slice_info.config","""<config><plate><metadata key="index" value="1"/><filament id="1" used_g="12.5"/></plate></config>""")
+                entry("project_settings.config","""{"filament_type":["PLA"],"filament_colour":["#EE4411FF"]}""")
+            }
+            val plate=Slices.read(f).single()
+            assertEquals("PLA",plate.materials.single().type)
+            assertEquals("EE4411",plate.materials.single().color)
+            assertEquals(12.5,plate.materials.single().grams)
+        }finally{f.delete()}
+    }
     @Test fun plates(){
         val f=java.io.File.createTempFile("panelslice",".3mf")
         try{
@@ -1653,6 +1672,19 @@ DevName.bambu.com: My P1S"""
     @Test fun configRoundTrip(){
         val c=Config(Printer("10.0.0.10","A00123456789","12345678"),listOf(fan,Device(route=Route.HA,id="light.a")),true)
         assertEquals(c,Config.decode(c.encode()))
+    }
+
+    @Test fun amsClimateSourcesRoundTripAndLegacyDefault(){
+        val source=Config(amsClimateSources=mapOf(
+            0 to AmsClimateSetting(AmsClimateMode.XIAOMI,"meter-a"),
+            1 to AmsClimateSetting(AmsClimateMode.BOTH,"meter-b"),
+            2 to AmsClimateSetting(AmsClimateMode.AMS,""),
+            254 to AmsClimateSetting(AmsClimateMode.XIAOMI,"meter-external")
+        ))
+        assertEquals(source,Config.decode(source.encode()))
+        assertEquals(emptyMap<Int,AmsClimateSetting>(),Config.decode("{}").amsClimateSources)
+        val bad=JSONObject(source.encode()).put("ams_climate_sources",json("0" to json("mode" to "UNKNOWN")))
+        assertEquals(AmsClimateMode.AMS,Config.decode(bad.toString()).amsClimateSources[0]?.mode)
     }
     @Test fun video(){
         val auth=Commands.cameraAuth("abcdefgh")

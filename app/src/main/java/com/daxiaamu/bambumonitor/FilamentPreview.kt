@@ -87,12 +87,13 @@ internal class FilamentPreview private constructor(private val engine:Engine,pri
         indices?.let{engine.destroyIndexBuffer(it)}
         batches.clear()
         indices=null
+        uploadedLevel=null
     }
 
     private fun uploadLevel(level:Int,job:Job?){
         if(level==uploadedLevel)return
         releaseBuffers()
-        mesh=source.geometry()
+        if(!::mesh.isInitialized)mesh=source.geometry() else mesh.reset()
         mesh.compact(level)
         job?.ensureActive()
         check(mesh.vertexBytes<=vertexBudget){"Plate exceeds vertex budget"}

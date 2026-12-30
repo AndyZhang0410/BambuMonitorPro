@@ -73,7 +73,7 @@ internal sealed class Manual(val label:String,val holdMs:Long=1500) {
         fun confirmedBy(d:AmsDryer)=if(stop)d.stage in 3..4 || d.idle else d.running
         fun guard(r:Report):String? {
             val d=r.dryers[unit] ?: return "未识别到 AMS 2 Pro"
-            if(!d.remote)return "未收到远程烘干信息，请在机身上操作"
+            if(!d.remote)return "当前打印机或 AMS 固件未开放远程烘干，请在打印机屏幕操作"
             if(stop)return if(d.running)null else "烘干状态已变化"
             if(!d.idle)return d.status
             d.restriction?.let{return it}

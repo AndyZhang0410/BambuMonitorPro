@@ -82,41 +82,35 @@ private data class ViewRequest(val angle:ViewAngle,val level:Int,val zoom:Float,
     val plate=model.plate
     val still=remember(plate){decodeThumbnail(plate?.thumb)}
     val level by rememberUpdatedState(print?.level(report?.layer,report?.layers,report?.progress))
-    val context=androidx.compose.ui.platform.LocalContext.current.applicationContext
-    LaunchedEffect(model,print,full){
-        if(print==null)return@LaunchedEffect
+    val store=(androidx.compose.ui.platform.LocalContext.current.applicationContext as? PanelApp)?.previewRender
+    LaunchedEffect(model,print,full,store){
+        if(print==null || store==null)return@LaunchedEffect
         val palette=model.palette
-        java.util.concurrent.Executors.newSingleThreadExecutor{task->Thread(task,"PlatePreview")}
-            .asCoroutineDispatcher().use{worker->
-                withContext(worker){
-                    PlateRenderer(context,print,palette).use{renderer->
-                        snapshotFlow{ViewRequest(angle,level?:print.lastLevel,zoom,aspect)}
-                            .transformLatest{request->
-                                if(full && (request.angle!=ViewAngle() || request.zoom!=1f)){
-                                    emit(request to 400)
-                                    delay(180)
-                                }
-                                emit(request to if(full)1080 else 720)
-                                // Keep only the final bitmap while the display is idle.
-                                delay(6000)
-                                emit(request to 0)
-                            }.conflate().collect{(request,h)->
-                                if(h==0){
-                                    renderer.close()
-                                }else{
-                                    val w=(h*request.aspect).roundToInt()
-                                    val image=renderer.frame(w,h,request.angle,request.level,request.zoom,
-                                        (h*1.35f).roundToInt(),coroutineContext[Job])
-                                    ensureActive()
-                                    if(image==null){
-                                        model.issue="当前无法显示 3D 预览"
-                                        return@collect
-                                    }
-                                    frame=image.asImageBitmap() to request.zoom
-                                }
-                            }
-                    }
+        var lastLevel=Int.MIN_VALUE
+        var lastProgressAt=0L
+        snapshotFlow{ViewRequest(angle,level?:print.lastLevel,zoom,aspect)}
+            .transformLatest{request->
+                if(full && (request.angle!=ViewAngle() || request.zoom!=1f)){
+                    emit(request to 400)
+                    delay(180)
                 }
+                val quick=frame==null
+                emit(request to if(quick)540 else if(full)1080 else 720)
+            }.conflate().collect{(request,h)->
+                val now=android.os.SystemClock.elapsedRealtime()
+                if(request.level!=lastLevel && lastLevel!=Int.MIN_VALUE && now-lastProgressAt<1200){
+                    delay(1200-(now-lastProgressAt))
+                }
+                val w=(h*request.aspect).roundToInt()
+                val image=store.render(print,palette,w,h,request.angle,request.level,request.zoom,
+                    (h*1.35f).roundToInt(),coroutineContext[Job])
+                ensureActive()
+                if(image==null){
+                    model.issue="当前无法显示 3D 预览"
+                    return@collect
+                }
+                lastLevel=request.level;lastProgressAt=android.os.SystemClock.elapsedRealtime()
+                frame=image.asImageBitmap() to request.zoom
             }
     }
     val gesture=if(!full)Modifier else Modifier.pointerInput(print){
@@ -162,11 +156,13 @@ private data class ViewRequest(val angle:ViewAngle,val level:Int,val zoom:Float,
 
 @Composable internal fun FileModel(file:java.io.File?,plate:Plate,example:Int?,mod:Modifier,
     publish:(ModelPreview)->Unit){
+    val cache=(androidx.compose.ui.platform.LocalContext.current.applicationContext as? PanelApp)?.previewCache
     var model by remember(file,plate,example){mutableStateOf(ModelPreview(plate,note="生成 3D…"))}
     var full by remember(plate){mutableStateOf(false)}
-    LaunchedEffect(file,plate,example){
+    LaunchedEffect(file,plate,example,cache){
         publish(model)
-        model=platePreview(file,plate,example)
+        val cached=file?.let{source->cache?.memory("${source.absolutePath}|${source.length()}|${source.lastModified()}|${plate.number}|${plate.md5}")}
+        model=cached ?: platePreview(file,plate,example,cache)
         publish(model)
     }
     Box(mod.clip(PanelCardShape).clickable(enabled=model.available){full=true}){

@@ -1,9 +1,13 @@
 package com.daxiaamu.bambumonitor
 
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.ui.semantics.Role
@@ -20,6 +24,9 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.*
 import java.time.LocalTime
@@ -501,98 +508,211 @@ internal class DemoDevices {
 }
 
 @Composable internal fun SpoolPage(r:Report,block:String?,online:Boolean,edit:(Spool)->Unit,
-                                  waiting:Int?,dry:(Int)->Unit,choose:(Int)->Unit){
+                                  waiting:Int?,dry:(Int)->Unit,emptyPrompts:Map<Int,EmptySpoolPrompt>,
+                                  checkEmpty:(Int)->Unit,manualMapping:()->Unit,choose:(Int)->Unit,
+                                  feedExternal:()->Unit,
+                                  climateSources:Map<Int,AmsClimateSetting>,climateSensors:List<Device>,
+                                  climateReadings:Map<String,Reading>,openClimate:(Int)->Unit,
+                                  amsOfficial:Set<Int>,toggleOfficial:(Int)->Unit){
     val units=r.amsUnits
-    var current by remember(r.tray,units){mutableIntStateOf(r.activeAms.takeIf{it in units}?:units.first())}
-    val numbers=r.unitSlots(current)
-    val extended=numbers.any{it !in 0..15} || r.rack!=null
+    var current by remember(units){mutableIntStateOf(r.activeAms.takeIf{it in units}?:units.first())}
+    // Follow the printer only when its active AMS unit changes. Routine slot/progress updates
+    // must not pull the page away from the unit the user is inspecting.
+    LaunchedEffect(r.activeAms,units){if(r.activeAms in units)current=r.activeAms}
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=10.dp).padding(bottom=10.dp)){
         val tall=maxHeight>450.dp
-        val gap=if(numbers.size>7)4.dp else if(numbers.size>4)6.dp else 10.dp
-        val dryer=r.dryers[current]?.takeIf{online}
-        val locked=dryer?.idle==false || waiting==current
-        val selectorWidth=maxWidth*if(dryer==null).42f else .26f
-        val width=((maxWidth-gap*(numbers.size-1))/numbers.size.coerceAtLeast(1)).coerceAtLeast(72.dp)
-        val compact=width<136.dp
-        val scroll=rememberScrollState()
+        val pageMaxWidth=maxWidth
         val density=androidx.compose.ui.platform.LocalDensity.current
-        val activeIndex=numbers.indexOf(r.tray)
-        LaunchedEffect(current,activeIndex,width,scroll.maxValue){
-            if(scroll.maxValue!=Int.MAX_VALUE)scroll.scrollTo(with(density){
-                ((width+gap)*activeIndex-(maxWidth-width)/2).roundToPx().coerceAtLeast(0)
-            })
-        }
-        val h=maxHeight.coerceAtLeast(282.dp)
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).height(h),
-            verticalArrangement=Arrangement.spacedBy(10.dp)){
-            val rack=Rack.forUnit(current)
-            if(rack!=null && numbers.size==rack.count){
-                RackCards(rack,r,online,edit,choose,Modifier.weight(1f).fillMaxWidth())
-            }else Row(Modifier.weight(1f).fillMaxWidth().horizontalScroll(scroll),horizontalArrangement=Arrangement.spacedBy(gap)){
-                numbers.forEach{n->
-                    val data=r.slots.find{it.number==n}
-                    val active=n==r.tray
-                    val tint=data.tint()
-                    val missing=!r.present(n)
-                    Column(Modifier.width(width).fillMaxHeight().clip(PanelCardShape)
-                        .background(if(active)Color(0xFF2F4033) else SurfaceColor)
-                        .border(1.dp,if(active)Mint else Color.Transparent,PanelCardShape)
-                        .clickable(enabled=n.hasTrayAddress() && (active || (!locked && !missing))){choose(if(active)255 else n)}
-                        .padding(if(compact)5.dp else 10.dp),
-                        verticalArrangement=Arrangement.spacedBy(5.dp),horizontalAlignment=Alignment.CenterHorizontally){
-                        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-                            Txt(slotName(n),if(compact)15 else if(tall)20 else 16,if(active)Mint else White,active)
-                            Spacer(Modifier.weight(1f))
-                            if(active && compact)Glyph(Icons.Rounded.CheckCircle,Mint,20,"使用中")
-                            else if(active)Txt("使用中",if(tall)17 else 13,Mint)
+        val swipeThreshold=with(density){56.dp.toPx()}
+        val currentDryer=r.dryers[current]?.takeIf{online}?.takeIf{it.remote || it.running || !it.idle}
+        val selectorWidth=maxWidth*if(currentDryer==null).42f else .26f
+        val currentNumbers=r.unitSlots(current)
+        val currentExtended=currentNumbers.any{it !in 0..15} || r.rack!=null
+        val currentDryerState=r.dryers[current]?.takeIf{online}
+        val locked=currentDryerState?.idle==false || waiting==current
+        Column(Modifier.fillMaxSize()){
+        AnimatedContent(
+            targetState=current,
+            modifier=Modifier.weight(1f).fillMaxWidth(),
+            transitionSpec={
+                val forward=units.indexOf(targetState)>=units.indexOf(initialState)
+                // Relay hand-off: the old card exits first, then the next card slides in.
+                slideInHorizontally(tween(240,delayMillis=140)){if(forward)it else -it} togetherWith
+                    slideOutHorizontally(tween(140)){if(forward)-it else it}
+            },
+            label="ams-page"
+        ){page->
+            val numbers=r.unitSlots(page)
+            val extended=numbers.any{it !in 0..15} || r.rack!=null
+            val gap=if(numbers.size>7)4.dp else if(numbers.size>4)6.dp else 10.dp
+            val dryerState=r.dryers[page]?.takeIf{online}
+            // Read-only idle AMS reports (notably P1S) should not advertise a control
+            // that the printer firmware does not support. Keep active status visible.
+            val dryer=dryerState?.takeIf{it.remote || it.running || !it.idle}
+            val locked=dryerState?.idle==false || waiting==page
+            val external=numbers==listOf(254)
+            val width=if(external)pageMaxWidth.coerceAtMost(280.dp)
+                else ((pageMaxWidth-gap*(numbers.size-1))/numbers.size.coerceAtLeast(1)).coerceAtLeast(72.dp)
+            val compact=width<136.dp
+            val cardScroll=rememberScrollState()
+            val pageScroll=rememberScrollState()
+            val activeIndex=numbers.indexOf(r.tray)
+            LaunchedEffect(page,activeIndex,width,cardScroll.maxValue){
+                if(cardScroll.maxValue!=Int.MAX_VALUE)cardScroll.scrollTo(with(density){
+                    ((width+gap)*activeIndex-(pageMaxWidth-width)/2).roundToPx().coerceAtLeast(0)
+                })
+            }
+            Column(Modifier.fillMaxSize().verticalScroll(pageScroll),
+                verticalArrangement=Arrangement.spacedBy(10.dp)){
+                val rack=Rack.forUnit(page)
+                if(rack!=null && numbers.size==rack.count){
+                    RackCards(rack,r,online,edit,emptyPrompts,checkEmpty,choose,Modifier.weight(1f).fillMaxWidth())
+                }else Row(Modifier.weight(1f).fillMaxWidth()
+                    .amsSwipe(units,page,cardScroll,swipeThreshold){current=it}
+                    .horizontalScroll(cardScroll),
+                    horizontalArrangement=if(external)Arrangement.Center else Arrangement.spacedBy(gap)){
+                    numbers.forEach{n->
+                        val data=r.slots.find{it.number==n}
+                        val active=n==r.tray
+                        val tint=data.tint()
+                        val missing=!r.present(n)
+                        Column(Modifier.width(width).fillMaxHeight().clip(PanelCardShape)
+                            .background(if(active)Color(0xFF2F4033) else SurfaceColor)
+                            .border(1.dp,if(active)Mint else Color.Transparent,PanelCardShape)
+                            .clickable(enabled=n.hasTrayAddress() && (active || (!locked && !missing))){choose(if(active)255 else n)}
+                            .padding(if(compact)5.dp else 10.dp),
+                            verticalArrangement=Arrangement.spacedBy(5.dp),horizontalAlignment=Alignment.CenterHorizontally){
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+                                Txt(slotName(n),if(compact)15 else if(tall)20 else 16,if(active)Mint else White,active)
+                                Spacer(Modifier.weight(1f))
+                                if(active && compact)Glyph(Icons.Rounded.CheckCircle,Mint,20,"使用中")
+                                else if(active)Txt("使用中",if(tall)17 else 13,Mint)
+                            }
+                            val spool=data?.takeIf{r.hasReel(n) || n==254}
+                            SpoolGauge(spool,tint,tall && !compact,Modifier.weight(1f).fillMaxWidth(),compact)
+                            if(spool!=null){
+                                val model=cloudText(spool.cloudModel).ifBlank{cloudText(spool.type)}
+                                    .ifBlank{if(n==254)"外置耗材" else "未设置材质"}
+                                val note=cloudText(spool.cloudNote).ifBlank{
+                                    if(n==254)"外置耗材" else "拓竹官方耗材"
+                                }
+                                Txt(model,if(compact)14 else if(tall)20 else 16,White,true)
+                                Txt(note,if(compact)12 else if(tall)14 else 12,Muted,false)
+                            }else{
+                                Txt(if(extended && data!=null)"空槽" else "未识别",
+                                    if(compact)14 else if(tall)20 else 16,Muted)
+                            }
+                            if(emptyPrompts.containsKey(n))Action("检查耗材",Icons.Rounded.Inventory2,
+                                Modifier.fillMaxWidth(),Amber,compact=compact){checkEmpty(n)}
+                            else StockButton(spool,tall && !compact,online,compact){if(spool!=null)edit(spool)}
+                            if(n==254)Action("手动进料",Icons.Rounded.Login,
+                                Modifier.fillMaxWidth(),Mint,compact=compact){feedExternal()}
                         }
-                        val spool=data?.takeIf{r.hasReel(n)}
-                        SpoolGauge(spool,tint,tall && !compact,Modifier.weight(1f).fillMaxWidth(),compact)
-                        val material=spool?.type?.ifBlank{"未设置材质"} ?: if(extended && data!=null)"空槽" else "未识别"
-                        Txt(material,if(compact)14 else if(tall)21 else 16,if(spool==null)Muted else White,false,Modifier.basicMarquee(iterations=Int.MAX_VALUE))
-                        StockButton(spool,tall && !compact,online,compact){if(spool!=null)edit(spool)}
                     }
                 }
             }
-            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                val hint=when{
-                    waiting==current -> "正在确认烘干状态"
-                    locked -> "${unitName(current)} 仓暂不可进料"
-                    else -> ""
+        }
+        Row(Modifier.fillMaxWidth().padding(top=6.dp),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.spacedBy(8.dp)){
+            val hint=when{
+                waiting==current -> "正在确认烘干状态"
+                locked -> "${unitName(current)} 仓暂不可进料"
+                else -> ""
+            }
+            Txt(hint.ifBlank{r.usageNote}.ifBlank{if(currentExtended)when{
+                !online -> "等待打印机连接"
+                currentNumbers.none{n->r.slots.any{it.number==n}} -> "正在获取耗材数据"
+                current==254 -> if(r.tray==254)"外置料架使用中" else "手动记录外置耗材 · 点击克数设置"
+                r.tray in currentNumbers -> "${slotName(requireNotNull(r.tray))} 使用中 · ${r.current.orEmpty()}"
+                else -> "已装载 ${currentNumbers.count{r.hasReel(it)}} / ${currentNumbers.size}"
+            } else block ?: when(r.tray){254->"外置料架";in currentNumbers->"点选料槽进料 · 点当前槽退料";else->"点选料槽进料"}},
+                if(tall)19 else 15,if(locked)Muted else if(r.current!=null)Mint else Muted,false,
+                Modifier.weight(1f).basicMarquee(iterations=Int.MAX_VALUE))
+            if(r.usageNote.contains("料槽映射不完整")){
+                Action("手动映射",Icons.Rounded.EditNote,color=Amber,compact=!tall){manualMapping()}
+            }
+            if(currentDryer!=null){
+                Action(if(current==waiting)"确认中" else currentDryer.label,Icons.Rounded.LocalFireDepartment,
+                    color=Amber,compact=!tall){dry(current)}
+            }
+            run{
+                val external=current==254
+                val climateSetting=climateSources[current] ?: if(external)AmsClimateSetting(mode=AmsClimateMode.XIAOMI) else AmsClimateSetting()
+                val showAms=!external && (climateSetting.mode==AmsClimateMode.AMS || climateSetting.mode==AmsClimateMode.BOTH)
+                val showSensor=external || climateSetting.mode==AmsClimateMode.XIAOMI || climateSetting.mode==AmsClimateMode.BOTH
+                if((showAms && online && (r.amsTemps.containsKey(current) || r.amsHumidity.containsKey(current))) ||
+                    (showSensor && climateSensors.any{it.key==climateSetting.sensorKey})){
+                    AmsClimateValues(r,current,climateSetting,climateSensors,climateReadings,tall){openClimate(current)}
+                }else IconButton(onClick={openClimate(current)},modifier=Modifier.size(if(tall)34.dp else 30.dp)){
+                    Glyph(Icons.Rounded.Tune,Muted,if(tall)21 else 18,"设置 ${unitName(current)} 温湿度显示")
                 }
-                Txt(hint.ifBlank{r.usageNote}.ifBlank{if(extended)when{
-                    !online -> "等待打印机连接"
-                    numbers.none{n->r.slots.any{it.number==n}} -> "正在获取耗材数据"
-                    r.tray in numbers -> "${slotName(requireNotNull(r.tray))} 使用中 · ${r.current.orEmpty()}"
-                    else -> "已装载 ${numbers.count{r.hasReel(it)}} / ${numbers.size}"
-                } else block ?: when(r.tray){254->"外置料架";in numbers->"点选料槽进料 · 点当前槽退料";else->"点选料槽进料"}},
-                    if(tall)19 else 15,if(locked)Muted else if(r.current!=null)Mint else Muted,false,
-                    Modifier.weight(1f).basicMarquee(iterations=Int.MAX_VALUE))
-                if(dryer!=null){
-                    Action(if(current==waiting)"确认中" else dryer.label,Icons.Rounded.LocalFireDepartment,
-                        color=Amber,compact=!tall){dry(current)}
-                }
-                if(online)r.amsTemps[current]?.let{temp->
-                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)){
-                        Glyph(Icons.Rounded.Thermostat,Amber,if(tall)22 else 18)
-                        Txt("温度 ${temp.roundToInt()}°",if(tall)19 else 15,White)
-                    }
-                }
-                if(online)r.amsHumidity[current]?.label?.let{label->
-                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                        Glyph(Icons.Rounded.WaterDrop,Blue,if(tall)22 else 18)
-                        Txt(label,if(tall)19 else 15,White)
-                    }
-                }
-                if(units.size>1)Row(Modifier.widthIn(max=selectorWidth).horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                    units.forEach{u->Action(unitName(u),Icons.Rounded.Album,filled=current==u){current=u}}
+                if(!external && current in 0..3){
+                    val official=current in amsOfficial
+                    Action(if(official)"官方" else "BMCU",
+                        if(official)Icons.Rounded.Verified else Icons.Rounded.Memory,
+                        compact=!tall,
+                        color=if(official)Amber else Mint){toggleOfficial(current)}
                 }
             }
+            if(units.size>1)Row(Modifier.widthIn(max=selectorWidth).horizontalScroll(rememberScrollState()),
+                horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                units.forEach{u->Action(unitName(u),Icons.Rounded.Album,filled=current==u){current=u}}
+            }
+        }
+        }
+    }
+}
+
+// Keep the upstream card-row scrolling under the finger. Only after that row reaches
+// its edge does another 56dp drag change AMS page, so neither gesture steals the other.
+private fun Modifier.amsSwipe(units:List<Int>,page:Int,scroll:ScrollState,threshold:Float,
+                              switchPage:(Int)->Unit):Modifier=pointerInput(units,page,scroll,threshold){
+    if(units.size<=1)return@pointerInput
+    awaitEachGesture{
+        val down=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
+        var totalX=0f
+        var totalY=0f
+        var edgeX=0f
+        var decided=false
+        var horizontal=false
+        var cardScrolling=false
+        var switched=false
+        while(true){
+            val event=awaitPointerEvent(PointerEventPass.Initial)
+            val change=event.changes.firstOrNull{it.id==down.id} ?: break
+            val delta=change.positionChange()
+            totalX+=delta.x
+            totalY+=delta.y
+            if(!decided && (kotlin.math.abs(totalX)>viewConfiguration.touchSlop ||
+                    kotlin.math.abs(totalY)>viewConfiguration.touchSlop)){
+                decided=true
+                horizontal=kotlin.math.abs(totalX)>kotlin.math.abs(totalY)
+            }
+            if(horizontal && !switched){
+                val canScroll=if(totalX<0)scroll.canScrollForward else scroll.canScrollBackward
+                if(canScroll){
+                    cardScrolling=true
+                    edgeX=totalX
+                }else{
+                    val distance=if(cardScrolling)totalX-edgeX else totalX
+                    if(kotlin.math.abs(distance)>=threshold){
+                        val index=units.indexOf(page)
+                        if(index>=0){
+                            val next=(index+if(totalX<0)1 else -1).coerceIn(units.indices)
+                            if(next!=index){switchPage(units[next]);switched=true}
+                        }
+                    }
+                }
+                // Let the nested horizontalScroll receive the drag while cards can move.
+                if(switched || !cardScrolling)change.consume()
+            }
+            if(!change.pressed)break
         }
     }
 }
 
 @Composable private fun RackCards(rack:Rack,r:Report,online:Boolean,edit:(Spool)->Unit,
+                                  emptyPrompts:Map<Int,EmptySpoolPrompt>,checkEmpty:(Int)->Unit,
                                   choose:(Int)->Unit,modifier:Modifier){
     BoxWithConstraints(modifier){
         val gap=if(maxWidth>=710.dp)9.dp else 6.dp
@@ -622,12 +742,14 @@ internal class DemoDevices {
                                         Txt(slotName(n),if(tall)19 else 15,if(active)Mint else if(spool!=null)White else Muted,active)
                                         if(active)Glyph(Icons.Rounded.CheckCircle,Mint,if(tall)20 else 15,"使用中")
                                     }
-                                    val material=if(data==null)"—" else if(spool==null)"空槽" else spool.type.ifBlank{"未设置"}
+                                    val material=if(data==null)"—" else if(spool==null)"空槽" else spool.displayLabel
                                     Txt(material,if(tall)17 else if(compact)13 else 14,if(spool==null)Muted else White,false,
                                         Modifier.basicMarquee(iterations=Int.MAX_VALUE))
                                 }
                             }
-                            if(spool!=null)StockButton(spool,tall,online,compact,short=!tall){edit(spool)}
+                            if(emptyPrompts.containsKey(n))Action("检查耗材",Icons.Rounded.Inventory2,
+                                Modifier.fillMaxWidth(),Amber,compact=compact){checkEmpty(n)}
+                            else if(spool!=null)StockButton(spool,tall,online,compact,short=!tall){edit(spool)}
                             else Spacer(Modifier.height(if(tall)54.dp else 38.dp))
                         }
                     }

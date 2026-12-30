@@ -39,11 +39,13 @@ import kotlin.math.roundToInt
                 if(plan.isNotEmpty())Txt(plan.joinToString(" · "),16,White,modifier=Modifier.weight(1.5f),lines=2)
             }
         }
-        if(d.idle || d.running){
+        if(!d.remote){
+            Txt("当前打印机或 AMS 固件未开放远程烘干；这里只能查看状态，请在打印机屏幕上启动或停止。",14,Muted,lines=3)
+        }else if(d.idle || d.running){
             val action=if(d.running)Manual.Dry(unit) else Manual.Dry(unit,temp,hours,rotate)
             val reason=block ?: action.blocked(r)
             if(reason!=null)Txt(reason,14,Amber,lines=2)
-            if(d.remote)Action(if(d.running)"停止烘干" else "开始烘干",
+            Action(if(d.running)"停止烘干" else "开始烘干",
                 if(d.running)Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                 Modifier.fillMaxWidth(),if(d.running)Amber else Mint,enabled=reason==null,filled=true){ask(action)}
         }else Txt(if(d.stage in 3..4)"请等待设备完成冷却或停止。" else "请立即查看机身提示并按设备说明处理。",15,Muted,lines=2)

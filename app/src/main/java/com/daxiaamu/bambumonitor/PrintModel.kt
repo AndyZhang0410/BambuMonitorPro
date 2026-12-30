@@ -1,9 +1,26 @@
 package com.daxiaamu.bambumonitor
 
 import kotlin.math.*
+import java.io.DataInputStream
+import java.io.DataOutputStream
 
 internal class PrintModel(val paths:Extrusions,val layerTop:IntArray){
     val lastLevel get()=paths.levels-1
+    companion object {
+        private const val MAGIC=0x504D5631
+        fun write(out:DataOutputStream,model:PrintModel){
+            out.writeInt(MAGIC);model.paths.write(out)
+            out.writeInt(model.layerTop.size)
+            for(v in model.layerTop)out.writeInt(v)
+        }
+        fun read(input:DataInputStream):PrintModel{
+            require(input.readInt()==MAGIC){"预览缓存版本不匹配"}
+            val paths=Extrusions.read(input)
+            val n=input.readInt();require(n in 0..10000)
+            val tops=IntArray(n){input.readInt()}
+            return PrintModel(paths,tops)
+        }
+    }
     fun level(layer:Int?,total:Int?,percent:Int?):Int{
         if(layer!=null && total!=null && total>0){
             if(layer<=0)return -1

@@ -79,15 +79,41 @@ enum class ScreenDelay(val seconds:Int,val label:String) {
     }
 }
 
+enum class AmsClimateMode(val label:String) { AMS("默认 AMS"), XIAOMI("智能传感器"), BOTH("同时显示") }
+data class AmsClimateSetting(val mode:AmsClimateMode=AmsClimateMode.AMS,val sensorKey:String="")
+
 data class Config(val printer:Printer=Printer(), val devices:List<Device> = emptyList(),
     val detect:Boolean=false,val lock:Boolean=false,val mi:String="",val haUrl:String="",val haToken:String="",
-    val screenDelay:ScreenDelay=ScreenDelay.THIRTY_SECONDS,val printSuccessAlert:Boolean=true) {
+    val screenDelay:ScreenDelay=ScreenDelay.THIRTY_SECONDS,val printSuccessAlert:Boolean=true,
+    val cloudEnabled:Boolean=false,val cloudRegion:String="china",val cloudEmail:String="",val cloudToken:String="",
+    val cloudBindings:Map<String,Long> = emptyMap(),val enhancedPreview:Boolean=false,
+    val amsClimateSources:Map<Int,AmsClimateSetting> = emptyMap(),
+    val amsOfficial:Set<Int> = emptySet()) {
     fun encode() = json("ip" to printer.ip,"sn" to printer.serial,"code" to printer.code,
         "devices" to JSONArray(devices.map { it.encode() }),"detect" to detect,"lock" to lock,
         "mi" to mi,"ha" to haUrl,"token" to haToken,
-        "screen_delay" to screenDelay.seconds,"print_success_alert" to printSuccessAlert).toString()
+        "screen_delay" to screenDelay.seconds,"print_success_alert" to printSuccessAlert,
+        "cloud_enabled" to cloudEnabled,"cloud_region" to cloudRegion,"cloud_email" to cloudEmail,"cloud_token" to cloudToken,
+        "cloud_bindings" to JSONObject(cloudBindings.mapKeys{it.key}),"enhanced_preview" to enhancedPreview,
+        "ams_climate_sources" to JSONObject(amsClimateSources.mapKeys{it.key.toString()}.mapValues{(_,v)->
+            json("mode" to v.mode.name,"sensor" to v.sensorKey)
+        }),"ams_official" to JSONArray(amsOfficial.sorted().toList())).toString()
     companion object {
         fun decode(s:String) = JSONObject(s).run {
+            val bindings=optJSONObject("cloud_bindings")?.let { obj ->
+                obj.keys().asSequence().mapNotNull { key->obj.optLong(key).takeIf{it>0}?.let{key to it}}.toMap()
+            }.orEmpty()
+            val climates=optJSONObject("ams_climate_sources")?.let { obj ->
+                obj.keys().asSequence().mapNotNull { key->key.toIntOrNull()?.let{unit->
+                    val row=obj.optJSONObject(key)
+                    val mode=runCatching{AmsClimateMode.valueOf(row?.optString("mode").orEmpty())}
+                        .getOrDefault(AmsClimateMode.AMS)
+                    unit to AmsClimateSetting(mode,row?.optString("sensor").orEmpty())
+                }}.toMap()
+            }.orEmpty()
+            val official=optJSONArray("ams_official")?.let{arr->
+                (0 until arr.length()).mapNotNull{arr.optInt(it,-1).takeIf{v->v in 0..3}}.toSet()
+            }.orEmpty()
             Config(Printer(optString("ip"),optString("sn"),optString("code")),
                 optJSONArray("devices").objects().map { d -> d.run {
                     Device(getString("key"),getString("name"),Route.valueOf(getString("route")),getString("id"),
@@ -95,14 +121,29 @@ data class Config(val printer:Printer=Printer(), val devices:List<Device> = empt
                         when(val rule=getString("rule")){ "FACE" -> Rule.PERSON; else -> Rule.valueOf(rule) },optString("types"),optInt("delay"),
                         optString("haTemperature"),optString("haHumidity"))
                 } },optBoolean("detect"),optBoolean("lock"),optString("mi"),optString("ha"),optString("token"),
-                ScreenDelay.fromSeconds(optInt("screen_delay")),optBoolean("print_success_alert",true))
+                ScreenDelay.fromSeconds(optInt("screen_delay")),optBoolean("print_success_alert",true),
+                optBoolean("cloud_enabled"),optString("cloud_region","china"),optString("cloud_email"),optString("cloud_token"),bindings,
+                optBoolean("enhanced_preview"),climates,official)
         }
     }
 }
 
 data class Spool(val number:Int,val type:String="",val color:String="",val remain:Int=-1,val low:Int?=null,val high:Int?=null,
     val capacity:Int?=null,val grams:Int?=null,val uid:String="",val rfid:Boolean=false,val local:Stock?=null,
-    val transparent:Boolean=false)
+    val transparent:Boolean=false,val cloudNote:String="",val cloudModel:String="")
+
+internal val Spool.displayLabel:String
+    get(){
+        val material=cloudText(cloudModel).ifBlank{cloudText(type)}
+            .ifBlank{if(number==254)"外置耗材" else "未设置材质"}
+        val note=cloudText(cloudNote)
+        return when{
+            number==254 && cloudText(type).isBlank() && note.isBlank() -> "外置耗材 · 点击设置"
+            number==254 && note.isBlank() -> "$material · 外置耗材"
+            note.isBlank() -> "$material · 拓竹官方耗材"
+            else -> "$material · $note"
+        }
+    }
 
 // Keep RGB for existing spool keys and material matching. Only the gauge needs alpha.
 private fun String.hasTransparency()=length==8 && all{it.digitToIntOrNull(16)!=null} &&
@@ -152,8 +193,9 @@ data class Report(
     val printStage:Int?=null,
     val dryers:Map<Int,AmsDryer> = emptyMap()
 ) {
-    val amsUnits get()=(listOfNotNull(rack?.unit)+slots.mapNotNull{slotUnit(it.number)}+amsHumidity.keys+amsTemps.keys+dryers.keys).distinct().ifEmpty{listOf(0)}
-    val activeAms get()=tray?.let(::slotUnit) ?: amsUnits.first()
+    val amsUnits get()=((listOfNotNull(rack?.unit)+slots.mapNotNull{slotUnit(it.number)}+amsHumidity.keys+amsTemps.keys+dryers.keys).distinct()+
+        if(slots.any{it.number==254})listOf(254) else emptyList()).ifEmpty{listOf(0)}
+    val activeAms get()=tray?.let{if(it==254)254 else slotUnit(it)} ?: amsUnits.first()
     val current get() = slots.find { it.number==tray }?.type?.trim()?.takeIf { it.isNotBlank() }
     val printing get() = state in setOf("RUNNING","PAUSE","PREPARE")
     // Preserve the cancellation code in task details without treating it as an active fault.

@@ -102,7 +102,7 @@ class FilamentTest {
         book.set(a,null)
         val device=job.copy(slots=listOf(a.copy(grams=752,capacity=1000)))
         book.observe(device.copy(state="FINISH"),3)
-        assertEquals(752.0,book.decorate(device).slots.single().remainingGrams)
+        assertEquals(752.0,book.decorate(device).slots.first{it.number==0}.remainingGrams)
         book.set(a,Stock(1000,500.0))
         book.observe(job.copy(trayMask=32),4)
         assertNull(book.decorate(job).slots.first().local)
@@ -112,7 +112,7 @@ class FilamentTest {
         val book=FilamentBook()
         book.set(reel,Stock(500,220.0))
         val moved=job.copy(slots=listOf(reel.copy(number=4)))
-        assertEquals(220.0,book.decorate(moved).slots.single().remainingGrams)
+        assertEquals(220.0,book.decorate(moved).slots.first{it.number==4}.remainingGrams)
         assertNull(book.decorate(job).slots.first().remainingGrams)
     }
     @Test fun colorSpecificFailedPrint(){

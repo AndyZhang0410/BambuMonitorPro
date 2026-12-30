@@ -7,7 +7,7 @@ import kotlin.math.*
 // Each extrusion is a closed prism. One index buffer serves every batch.
 // Sorting by top Z lets each draw select a contiguous range for its pass.
 internal class PrintGeometry(
-    private val data:ShortArray,rawCount:Int,
+    private val data:ShortArray,private val rawCount:Int,
     private val cx:Int,private val cy:Int,private val cz:Float,
     val sx:Float,val sy:Float,val sz:Float,private val first:Int
 ) {
@@ -37,11 +37,19 @@ internal class PrintGeometry(
     private val order=IntArray(count)
     private val span=maxOf(sx,sy,sz)
     private val scale=60000f/span
+    private val baseOrder:IntArray
+    private val baseEnd:IntArray
+    private val baseLow:ShortArray
     init {
         repeat(count){end[at(it*11+9)]++}
         for(i in 1..end.lastIndex)end[i]+=end[i-1]
         val cursor=end.copyOf()
         for(i in count-1 downTo 0)order[--cursor[at(i*11+9)]]=i*11
+        baseOrder=order.copyOf();baseEnd=end.copyOf();baseLow=low.copyOf()
+    }
+    fun reset(){
+        baseOrder.copyInto(order)
+        baseEnd.copyInto(end);baseLow.copyInto(low);count=rawCount
     }
     fun printed(level:Int)=if(level<0)0 else end[(level+first).coerceAtMost(end.lastIndex)]
     // A direct-mapped cache is sufficient: collisions merely skip a merge.
@@ -53,14 +61,14 @@ internal class PrintGeometry(
         for(j in order.indices){
             val i=order[j]
             var hash=at(i+10)
-            for(k in 0..7)hash=hash*31+at(i+k)
+            for(k in 0..7)hash=hash*31+at(i+k)/4
             val bucket=(hash xor (hash ushr 16)) and 65535
             val old=previous[bucket]
             previous[bucket]=j
             if(old<0 || old<cut && j>=cut)continue
             val p=order[old]
             if(data[p+9]!=data[i+8] || data[p+10]!=data[i+10])continue
-            if((0..7).any{data[p+it]!=data[i+it]})continue
+            if((0..7).any{abs((data[p+it].toInt() and 65535)-(data[i+it].toInt() and 65535))>2})continue
             low[i/11]=low[p/11]
             order[old]=-1
         }

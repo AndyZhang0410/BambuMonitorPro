@@ -13,19 +13,21 @@ import java.io.Closeable
 internal class PlateRenderer(private val context:Context,private val model:PrintModel,private val colors:IntArray):Closeable {
     private var gpu:FilamentPreview?=null
 
+    fun configure(shader:ByteArray){
+        val am=context.getSystemService(ActivityManager::class.java) ?: throw DeviceError("无法读取设备预览能力")
+        if((am.deviceConfigurationInfo?.reqGlEsVersion?:0)<0x30000 || am.isLowRamDevice)
+            throw DeviceError("设备不支持 3D 预览")
+        val active=FilamentPreview.open(PreviewRuntime.limits.vertexBytes)
+        gpu=active
+        active.configure(model.paths,colors,shader)
+    }
+
     // A null frame tells the UI to keep the embedded plate image, if present.
     fun frame(w:Int,h:Int,angle:ViewAngle,level:Int,zoom:Float,fit:Int,job:Job?):Bitmap? {
         job?.ensureActive()
         try{
             val active=gpu?:run{
-                val am=context.getSystemService(ActivityManager::class.java)?:return null
-                if((am.deviceConfigurationInfo?.reqGlEsVersion?:0)<0x30000 || am.isLowRamDevice)return null
-                val budget=(am.memoryClass/4).coerceIn(12,96)*1024*1024
-                val shader=context.assets.open("filament/spool.filamat").use{it.readBytes()}
-                FilamentPreview.open(budget).also{
-                    gpu=it
-                    it.configure(model.paths,colors,shader)
-                }
+                FilamentPreview.open(PreviewRuntime.limits.vertexBytes).also{gpu=it}
             }
             return active.render(w,h,angle.yaw,angle.pitch,level,zoom,fit,job)
         }catch(e:CancellationException){throw e}

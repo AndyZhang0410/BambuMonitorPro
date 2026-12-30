@@ -51,17 +51,28 @@ internal object Slices {
             runCatching{JSONObject(it.toString(Charsets.UTF_8))}.getOrNull()
         }
         val count=settings?.optJSONArray("filament_type")?.length()?:0
+        fun setting(key:String,index:Int)=settings?.optJSONArray(key)?.optString(index,"").orEmpty()
+        fun settingType(index:Int)=setting("filament_type",index)
+        fun settingColor(index:Int)=setting("filament_colour",index).ifBlank{setting("filament_color",index)}
         fun Element.props()=tags("metadata").associate{it.getAttribute("key") to it.getAttribute("value")}
         val byId=xml.associateBy{it.props()["index"]?.toIntOrNull()}
         var budget=8*1024*1024
         plates.map{n->
             val plate=byId[n]
             val props=plate?.props().orEmpty()
-            val materials=plate?.tags("filament").orEmpty().map{f->
+            val tags=plate?.tags("filament").orEmpty()
+            // Older or third-party slicers may omit type/color on slice_info
+            // filaments, or omit the filament tags entirely. Recover both from
+            // project_settings.config arrays indexed by filament id.
+            val materials=if(tags.isNotEmpty()) tags.map{f->
                 val id=f.getAttribute("id").toIntOrNull()?.takeIf{it in 1..64}?:throw DeviceError("未知的耗材编号")
-                Material(id,f.getAttribute("type").take(28),f.getAttribute("color").removePrefix("#").take(6),
+                val color=f.getAttribute("color").takeIf{it.isNotBlank()}?:settingColor(id-1)
+                val type=f.getAttribute("type").takeIf{it.isNotBlank()}?:settingType(id-1)
+                Material(id,type.take(28),normalizeColor(color),
                     f.getAttribute("used_g").toDoubleOrNull()?.takeIf{it>0 && it<=100000})
-            }.distinctBy{it.index}.sortedBy{it.index}
+            }.distinctBy{it.index}.sortedBy{it.index} else (1..count).map{id->
+                Material(id,settingType(id-1).take(28),normalizeColor(settingColor(id-1)),null)
+            }.filter{it.type.isNotBlank() || it.color.isNotBlank()}
             val thumb=part("Metadata/plate_$n.png",minOf(1024000,budget))?:
                 part("Metadata/plate_${n}_small.png",minOf(512000,budget))
             budget-=thumb?.size?:0

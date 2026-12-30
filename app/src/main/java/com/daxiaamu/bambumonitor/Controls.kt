@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable internal fun ChamberSwitch(lamp:Reading,online:Boolean,send:(String,String)->Unit,mod:Modifier=Modifier,
@@ -40,6 +41,10 @@ import kotlin.math.roundToInt
 
 @Composable internal fun Controls(app:PanelApp,tab:Int,r:Report,link:Link,demo:Boolean,visible:Boolean,run:(Manual)->Unit,simulate:(Spool)->Unit){
     val until by app.bambu.manualUntil.collectAsState()
+    val cloud by app.cloud.state.collectAsState()
+    val cfg by app.config.collectAsState()
+    val readings by app.readings.collectAsState()
+    val climateSensors=remember(cfg.devices){cfg.devices.filter{it.isMeter}}
     val clockTick by produceState(now(),visible){while(visible){value=now();delay(400)}}
     val tick=maxOf(clockTick,now())
     val connectionBlock=when{
@@ -55,6 +60,10 @@ import kotlin.math.roundToInt
     var pending by remember{mutableStateOf<Manual?>(null)}
     var picking by remember{mutableStateOf(false)}
     var heater by remember{mutableStateOf<Boolean?>(null)}
+    var checkingEmpty by remember{mutableStateOf<Int?>(null)}
+    var manualMapping by remember{mutableStateOf(false)}
+    var externalFeed by remember{mutableStateOf(false)}
+    var climateUnit by remember(tab,visible){mutableStateOf<Int?>(null)}
     var unlocked by remember{mutableLongStateOf(0L)}
     LaunchedEffect(tab,visible,link.online,demo){
         if(tab==5 && visible && link.online && !demo)app.bambu.refreshAxes()
@@ -79,6 +88,8 @@ import kotlin.math.roundToInt
     val ask:(Manual)->Unit=remember { { request -> latestAsk.value(request) } }
     var editing by remember(visible,link.online){mutableStateOf<Spool?>(null)}
     editing?.let{s->StockEditor(app,r,s,demo,connectionBlock ?: r.idleBlock,simulate){editing=null}}
+    if(manualMapping)ManualMappingEditor(app,r){manualMapping=false}
+    if(externalFeed)ExternalFeedSheet(r,connectionBlock ?: r.idleBlock){externalFeed=false}
     val request by app.bambu.dryRequest.collectAsState()
     var dryer by remember(tab,visible,link.online,r.connectionId){mutableStateOf<Int?>(null)}
     val dryBlock=connectionBlock ?: if(request!=null)"正在确认烘干状态" else null
@@ -87,8 +98,55 @@ import kotlin.math.roundToInt
         if(d==null)LaunchedEffect(unit){dryer=null}
         else DryerSheet(unit,d,r,dryBlock,{dryer=null}){dryer=null;ask(it)}
     }
-    if(tab==4)SpoolPage(r,changeBlock,demo || link.online,{editing=it},request?.second?.unit,{dryer=it}){ask(r.change(it))}
+    if(tab==4)SpoolPage(r,changeBlock,demo || link.online,{editing=it},request?.second?.unit,{dryer=it},
+        cloud.emptyPrompts,{checkingEmpty=it},{manualMapping=true},{ask(r.change(it))},
+        {externalFeed=true},
+        cfg.amsClimateSources,climateSensors,readings,
+        openClimate={if(!demo)climateUnit=it},
+        amsOfficial=cfg.amsOfficial,
+        toggleOfficial={unit->
+            val cur=app.config.value
+            val next=cur.amsOfficial.toMutableSet()
+            if(!next.add(unit))next.remove(unit)
+            app.save(cur.copy(amsOfficial=next))
+        })
     else PrinterPage(r,axisBlock,block==null,changeBlock==null,unlocked>tick,ask,{picking=true},{heater=it})
+    climateUnit?.let{unit->
+        val climateDefault=if(unit==254)AmsClimateSetting(mode=AmsClimateMode.XIAOMI) else AmsClimateSetting()
+        AmsClimateSheet(unit,cfg.amsClimateSources[unit] ?: climateDefault,climateSensors,readings,
+            close={climateUnit=null},save={setting->
+                val currentCfg=app.config.value
+                if(app.save(currentCfg.copy(amsClimateSources=currentCfg.amsClimateSources+(unit to setting))))
+                    climateUnit=null
+            },refresh={app.sync(it)})
+    }
+    checkingEmpty?.let{slot->
+        val prompt=cloud.emptyPrompts[slot]
+        if(prompt==null)LaunchedEffect(slot){checkingEmpty=null}
+        else Sheet("${slotName(slot)} 耗材检查",{if(!cloud.busy){app.cloud.dismissEmpty(slot);checkingEmpty=null}}){
+            Txt("检测到该槽位从有料变为空。",17,White,true)
+            Txt("原耗材：${prompt.type.ifBlank{"未设置材质"}}${if(prompt.uid.isNotBlank())" · RFID" else ""}",14,Muted)
+            Txt("请确认是否已经用完并取出料盘。选择“换料”会立即将当前余量同步到云端；选择“已用完”会将对应拓竹云端库存更新为 0 g。",15,White,lines=4)
+            if(cloud.message.isNotBlank())Txt(cloud.message,14,Muted,lines=3)
+            Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                Action("取消",Icons.Rounded.Close,Modifier.weight(1f),Muted,!cloud.busy){
+                    app.cloud.dismissEmpty(slot);checkingEmpty=null
+                }
+                Action("换料",Icons.Rounded.SwapHoriz,Modifier.weight(1f),Mint,!cloud.busy){
+                    app.scope.launch{
+                        try{app.cloud.confirmSwap(slot);checkingEmpty=null}
+                        catch(_:Exception){}
+                    }
+                }
+                Action("已用完",Icons.Rounded.Check,Modifier.weight(1f),Amber,!cloud.busy,filled=true){
+                    app.scope.launch{
+                        try{app.cloud.confirmEmpty(slot);checkingEmpty=null}
+                        catch(_:Exception){}
+                    }
+                }
+            }
+        }
+    }
     if(picking)Sheet("选择 AMS 料槽",{picking=false}){
         val list=r.slots.filter{r.present(it.number)}
         if(list.isEmpty()) Hint("没有识别到可用的 AMS 料槽")
@@ -99,7 +157,7 @@ import kotlin.math.roundToInt
                 verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)){
                 val tint=runCatching{Color(android.graphics.Color.parseColor("#"+s.color))}.getOrDefault(Muted)
                 Glyph(Icons.Rounded.Album,tint,30)
-                Txt("${slotName(s.number)}    ${s.type}",16,White,false,Modifier.weight(1f))
+                Txt("${slotName(s.number)}    ${s.displayLabel}",16,White,false,Modifier.weight(1f))
                 Txt(if(active)"使用中" else "进料  ›",15,if(active)Muted else Mint)
             }
         }
@@ -143,6 +201,24 @@ import kotlin.math.roundToInt
                 }
             }
         }
+    }
+}
+
+@Composable private fun ExternalFeedSheet(r:Report,block:String?,close:()->Unit){
+    val spool=r.slots.firstOrNull{it.number==254}
+    Sheet("外置料盘 · 手动进料",close){
+        Txt("外置料架没有 AMS 料槽地址，App 不能像 AMS 一样远程下发进料指令。请按下面步骤在打印机上手动进料。",15,White,lines=4)
+        if(block!=null)Hint(block)
+        Txt("当前外置耗材：${spool?.displayLabel ?: "未设置"}",14,Mint,lines=2)
+        Column(verticalArrangement=Arrangement.spacedBy(9.dp)){
+            Txt("1. 确认打印机空闲、喷头已退料并停止加热；清理进料口附近的残料。",15,White,lines=3)
+            Txt("2. 将外置料盘装到料架，料丝穿过导料管；斜剪料头，保持料路顺畅。",15,White,lines=3)
+            Txt("3. 在打印机屏幕进入“耗材 → 进料”，选择外置料架；按屏幕提示开始进料。",15,White,lines=3)
+            Txt("4. 轻推料丝并持续观察，直到喷嘴稳定挤出新料；确认没有打滑、堵头和乱线。",15,White,lines=3)
+            Txt("5. 回到 App 查看当前进料槽是否显示“外置料架”。确认无误后再开始打印。",15,White,lines=3)
+        }
+        Hint("如果打印机屏幕没有外置料架选项，请先确认已在切片任务里选择外置料架，或在打印机设置中启用外置料架。")
+        Action("我知道了",Icons.Rounded.Check,Modifier.fillMaxWidth(),Mint,filled=true){close()}
     }
 }
 

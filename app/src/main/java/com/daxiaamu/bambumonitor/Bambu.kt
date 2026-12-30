@@ -227,6 +227,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                         entry?.getOrNull()?.let { (delta,receivedAt)->
                             val fanUpdate=delta.fanReadings()
                             val next=report.merge(delta,fanUpdate,p1s=c.kind==PrinterKind.P1S)
+                            if(g==generation)(context as PanelApp).cloud.observe(c,report,next,book)
                             // Use consecutive reports from this MQTT session. The UI retains
                             // offline snapshots and its progress notifications are throttled.
                             val completed=next.finishedAfter(report)
@@ -243,6 +244,10 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                             }
                             if(g==generation)synchronized(book){
                                 book.observe(report,receivedAt)
+                                (context as PanelApp).cloud.capture(c,report,book)
+                                if(completed && report.state=="FINISH"){
+                                    scope.launch{(context as PanelApp).cloud.finished(c,report,book)}
+                                }
                                 val decorated=book.decorate(report)
                                 status.update { old -> if(g==generation)old.receive(decorated,light,receivedAt,fanUpdate) else old }
                                 if(book.runId()!=lastUsageRun){
@@ -250,7 +255,7 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
                                     lastUsageRun=book.runId()
                                     nextAttempt=0
                                 }
-                                if(book.needsUsage() && now()>=nextAttempt && pendingUsage?.isActive!=true)
+                                if((book.needsUsage() || book.needsMappingRepair()) && now()>=nextAttempt && pendingUsage?.isActive!=true)
                                     retrieveUsage(book,report.modelKey(),c)
                             }
                         }
@@ -441,24 +446,24 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             delay(2200)
             try{
                 sourceLock.withLock {
-                    if(stock!==book || book.runId()!=id || !book.needsUsage() || printer!=device)return@withLock
+                    if(stock!==book || book.runId()!=id || (!book.needsUsage() && !book.needsMappingRepair()) || printer!=device)return@withLock
                     val card=SdCard(device,tls(device,990))
                     (context as PanelApp).withPlate(card,key){file,plate->
-                        attachUsage(book,id,key,measureUsage(file,plate))
+                        attachUsage(book,id,key,measureUsage(file,plate),plate.materials)
                         ModelPreview()
                     }
                 }
             }catch(e:CancellationException){throw e}catch(_:Exception){ /* Retry while the same print is active. */ }
         }
     }
-    internal fun attachUsage(book:FilamentBook,id:Long,key:ModelKey,usage:List<Portion>){
+    internal fun attachUsage(book:FilamentBook,id:Long,key:ModelKey,usage:List<Portion>,materials:List<Material> = emptyList()){
         synchronized(book){
             val currentReport=status.value.report
             val active=currentReport.modelKey()
             if(book!==stock || book.runId()!=id ||
                 active.plate!=null && active.plate!=key.plate ||
                 active.name.isNotBlank() && key.name.isNotBlank() && active.name!=key.name)return
-            book.attach(id,usage,currentReport)
+            book.attach(id,usage,currentReport,materials)
             status.update{if(stock===book)it.copy(report=book.decorate(it.report)) else it}
         }
     }
@@ -470,6 +475,16 @@ class Bambu(private val context:Context,private val scope:CoroutineScope) {
             if(stock!==book || !link.online || live?.stockKey!=spool.stockKey || !link.report.hasReel(spool.number))
                 throw DeviceError("料卷已变化，请重新选择")
             book.set(live,value)
+            status.update{if(stock===book)it.copy(report=book.decorate(it.report)) else it}
+        }
+    }
+    internal fun calibrateExternal(book:FilamentBook?,spool:Spool,type:String,color:String,value:Stock?){
+        if(book==null)throw DeviceError("请先连接打印机")
+        synchronized(book){
+            val link=status.value
+            if(stock!==book || !link.online || link.report.slots.none{it.number==254})
+                throw DeviceError("请先连接打印机并打开耗材页")
+            book.setExternal(type,color,value)
             status.update{if(stock===book)it.copy(report=book.decorate(it.report)) else it}
         }
     }

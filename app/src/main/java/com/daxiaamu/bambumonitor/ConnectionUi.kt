@@ -67,11 +67,31 @@ import kotlinx.coroutines.*
     val active by activity.app.foreground.collectAsState()
     var wifi by remember{mutableStateOf<String?>(null)}
     var enabled by remember{mutableStateOf<Boolean?>(null)}
+    var usbDebug by remember{mutableStateOf<Boolean?>(null)}
+    var diag by remember{mutableStateOf("")}
     val launcher=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){}
     LaunchedEffect(active){
         while(active && isActive){
             wifi=runCatching{activity.wifiAddress()}.getOrNull()
-            enabled=runCatching{Settings.Global.getInt(activity.contentResolver,"adb_wifi_enabled")==1}.getOrNull()
+            usbDebug=runCatching{Settings.Global.getInt(activity.contentResolver,"adb_enabled",-1)==1}.getOrNull()
+            enabled=runCatching{
+                val g=Settings.Global.getInt(activity.contentResolver,"adb_wifi_enabled",-1)
+                val s=Settings.Secure.getInt(activity.contentResolver,"adb_wifi_enabled",-1)
+                val port=runCatching{
+                    val c=Class.forName("android.os.SystemProperties")
+                    val m=c.getMethod("get",String::class.java)
+                    listOf("service.adb.tcp.port","persist.adb.tcp.port").mapNotNull{k->
+                        val v=m.invoke(null,k) as? String
+                        if(!v.isNullOrBlank()&&v!="0")v else null
+                    }
+                }.getOrDefault(emptyList())
+                diag="Global=$g Secure=$s TCP=${port.joinToString()}"
+                when{
+                    g==1||s==1->true
+                    port.isNotEmpty()->true
+                    else->false
+                }
+            }.getOrNull()
             delay(2000)
         }
     }
@@ -87,7 +107,7 @@ import kotlinx.coroutines.*
     Tile(Modifier.fillMaxWidth(),compact=true){
         Row(verticalAlignment=Alignment.CenterVertically){
             Txt("无线 ADB",17,White,true,Modifier.weight(1f))
-            Txt(when{wifi==null->"未连 Wi-Fi";enabled==true->"已开启";enabled==false->"已关闭";else->"查看系统状态"},
+            Txt(when{wifi==null->"未连 Wi-Fi";enabled==true->"已开启";enabled==false&&usbDebug==true->"仅USB调试";enabled==false->"已关闭";else->"查看系统状态"},
                 14,if(enabled==true)Mint else Muted,true)
         }
         Action(when(enabled){true->"关闭无线调试";false->"开启无线调试";null->"管理无线调试"},
@@ -97,6 +117,7 @@ import kotlinx.coroutines.*
             TextButton(onClick={open(false)}){Txt("系统配对 / 管理",14,Mint)}
         }
         if(wifi!=null)Txt("Wi-Fi   $wifi",15,Muted)
-        Hint("在可信 Wi-Fi 上启用。点系统「无线调试」文字进入配对页，使用系统配对码或二维码，完成后及时关闭。")
+        if(diag.isNotEmpty())Txt(diag,12,Muted)
+        Hint("在可信 Wi-Fi 上启用。「USB调试」和「无线调试」是开发者选项里两个独立开关，此处检测的是「无线调试」。点系统「无线调试」文字进入配对页，使用系统配对码或二维码，完成后及时关闭。")
     }
 }
