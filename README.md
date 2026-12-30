@@ -1,3 +1,123 @@
+# 拓竹工作台 · BambuMonitorPro（定制版）
+
+> 本仓库是 [daxiaamu/BambuMonitorPro](https://github.com/daxiaamu/BambuMonitorPro) 的定制 Fork，基于 `v1.4.64` 叠加 31 个增量迭代（cloud.1 → cloud.31）。**所有新增能力默认关闭**，不开启时完全走源版路径。
+>
+> 云端耗材同步的核心思路来自 [@Lycus0321/yuliang](https://github.com/Lycus0321/yuliang)，在此之上独立重新实现。
+
+[上游项目](https://github.com/daxiaamu/BambuMonitorPro) · [功能总览](#功能总览) · [功能说明](#功能说明) · [快速上手](#快速上手) · [版本与改动](#版本与改动) · [来源与致谢](#来源与致谢)
+
+---
+
+## 功能总览
+
+| # | 功能域 | 解决的问题 |
+|:-:|---|---|
+| 一 | 云端耗材同步 | 第三方 App 打印后云端余量不更新 |
+| 二 | 3D 预览性能 | 大模型卡顿、切页重载、内存占用高 |
+| 三 | 多色槽位映射 | Studio 多色任务「料槽映射不完整」 |
+| 四 | 外置料盘 | 外置料盘没有对应位置、无法扣料 |
+| 五 | 耗材页交互 | 切 AMS 操作繁琐、动效生硬 |
+| 六 | 温湿度来源 | 无法选用米家温湿度计 |
+| 七 | 型号显示 | 只显示基础材质、字符串 `"null"` 上屏 |
+| 八 | 其他修复 | 烘干提示、无线 ADB 误判 |
+
+改动规模：31 个文件（新增 7 · 修改 24），+2623 / −200 行，152 项测试全部通过。上游 PR [#1](https://github.com/daxiaamu/BambuMonitorPro/pull/1) 等待 review。
+
+---
+
+## 功能说明
+
+### 一、云端耗材库存同步
+
+拓竹官方 App 打印完成会自动扣减云端余量，第三方 App 不写云端。本功能补上这块：登录拓竹账号（区分国区/国际区，Token 存 Android Keystore）→ 拉取云端耗材 → 为本地料卷绑定 → 打印完成按用量回写。
+
+匹配优先级：手动绑定 > SN + AMS ID + 槽位自动匹配；找不到或有歧义时不猜测，要求手动绑定。防重复扣料用三层机制——任务进度水位、待同步记录持久化、PUT 后回读校验才删记录；App 中途崩溃重启也会继续重试且不重复扣。
+
+**官方 AMS / BMCU 标记**：官方 AMS 的云端余量由拓竹管理，第三方写入会被忽略。每个 AMS 页底部可切换来源——BMCU 照常自动回写；官方 AMS 打印结束跳过自动回写，只保留本机记录。耗材从官方 AMS 取出后云端余量可写，所以空盘弹窗的「换料」「已用完」对两者都生效，保证库存准确。标记持久化，重启不丢。
+
+### 二、3D 预览性能与内存优化
+
+源版超过 150 万段直接回退、顶点预算固定 `memoryClass/4`，大内存平板被按低端机处理，且切页重复解析、无磁盘缓存。
+
+改为按**应用堆内存**动态分四档，最高档（增强预览 + 堆 ≥ 512 MiB）支持 1200 万段 / 384 MiB 顶点 / 2048 MiB 磁盘缓存。几何缓存写入本地 `/files/preview-cache/`，缓存损坏自动重建。单一 Filament Engine + 单一 worker，切页回来直接复用几何与 GPU buffer，不重新加载。显示上缩略图优先、首帧 540p 后台补高清、进度节流约 1200 ms。
+
+cloud.31 还修了一个性能回退：型号刷新原本每条 MQTT 消息（1–3 秒）都加锁遍历槽位并重算 UI，与 3D 渲染抢 CPU；改为指纹脏检查后，数据没变直接跳过，预览不再被拖慢。
+
+### 三、多色打印槽位映射
+
+Studio 发起的多色任务，MQTT 上报的 `ams_mapping` 常不完整，扣料时提示「料槽映射不完整」。问题是打印机和 App 各自知道槽位，但协议层没对上——属于映射消解问题。
+
+按「打印机映射优先 → 材质+颜色唯一匹配 → 多候选不猜」的顺序消解。同色多卷自动续料时，用 `tray_now` 变化点记录进度边界（`supplyRuns`），打印结束按区间分别扣对应槽位。实在判断不了时提供手动入口：仿官方切片软件样式，先显示模型颜色，再为每种颜色选 AMS 槽位，带颜色色块，四槽一行、AMS 分组。
+
+### 四、外置料盘
+
+源版耗材页只有 A–D 四个 AMS，外置料盘没有位置。新增外置页签（槽位 254），库存与 A–D 完全独立；可从云端选未占用料卷（排除已绑定 / 已匹配 / 仍绑 AMS 的），写入材质颜色克数备注后自动绑定、打印后扣料。外置手动进料带步骤提示，温湿度只显示米家智能传感器。
+
+### 五、耗材页交互
+
+A/B/C/D/外置支持左右滑动切换、首尾不循环；保留源版卡片小动效与滚动手感，末端接力动效为 140 ms 滑出 + 240 ms 滑入，不用淡入淡出。底部栏（提示/映射/烘干/温湿度/ABCD）固定不动，只有内容区参与动画。只在进料仓变化时跟随 `activeAms`，普通刷新不强制切页。
+
+### 六、温湿度来源
+
+每个 AMS 可独立选择 **AMS** / **XIAOMI** / **BOTH**（两者同时显示），界面带来源小标。外置页只有智能传感器读数。设置持久化在 `Config.amsClimateSources`。
+
+### 七、型号显示与 null 修复
+
+卡片原先只显示 `PLA` / `PETG` 基础材质。修正字段优先级：`filamentName` 是完整型号（`PLA Basic`、`PETG Matte`、`PLA Marble`），优先取它，`displayName` 仅兜底；App 启动后自动拉取云端型号补齐本机。过滤 null 与字符串 `"null"`，卡片固定两排显示、不滚动——第一排完整型号，第二排备注或「拓竹官方耗材」。
+
+### 八、其他修复
+
+- **远程烘干**：P1S 等不支持远程烘干的设备改为友好提示，空闲时隐藏不可用入口
+- **无线 ADB**：源版只读一个键值，导致 `adb tcpip 5555` 开了仍显示关闭；改为 Global / Secure / `service.adb.tcp.port` 三重检测，并显示原始诊断值
+
+---
+
+## 快速上手
+
+1. **云端同步**：设置 → 云端 → 选区登录 → 刷新耗材列表 → 绑定本地料卷 → 打印完成自动回写，异常时点「重试」
+2. **官方 AMS**：每个 AMS 底部点「官方 / BMCU」切换；空盘弹窗选「取消 / 换料 / 已用完」
+3. **外置料盘**：滑到外置页 → 从云端选未占用料卷 → 设置克数备注 → 打印后自动扣料
+4. **大内存预览**：设置打开「增强预览」，堆 ≥ 512 MiB 时进最高档；几何缓存落盘，切页回来不重载
+
+---
+
+## 版本与改动
+
+版本从 `cloud.1`（云端回写首版）逐步迭代到 `cloud.31`（官方 AMS 标记 + 空盘三选 + 预览变慢修复），中间主要节点：
+
+| 阶段 | 版本 | 内容 |
+|---|---|---|
+| 云端同步 | cloud.1–5、8、29、31 | 回写、防重、匹配、型号、官方 AMS |
+| 预览优化 | cloud.6、cloud.31 | 动态预算、磁盘缓存、切页复用、性能修复 |
+| 多色映射 | cloud.10–16 | 映射消解、同色续料、手动选槽 UI |
+| 外置料盘 | cloud.7、8、25、26 | 外置页、云端选卷、扣料、进料 |
+| 耗材页交互 | cloud.17–23 | 滑动切页、固定底栏、动效共存 |
+| 温湿度 | cloud.24、25 | 三种来源、来源小标 |
+| 型号显示 | cloud.26、28、29 | 完整型号、null 修复、两排显示 |
+| 其他 | cloud.9、30 | 烘干提示、无线 ADB 检测 |
+
+**新增文件**：`CloudFilament.kt`、`CloudSettings.kt`、`PreviewCache.kt`、`PreviewLimits.kt`、`PreviewRenderStore.kt` 及两个测试文件。
+**主要修改**：`FilamentBook.kt`、`Landscape.kt`、`FilamentUi.kt`、`Bambu.kt`、`Models.kt`、`AmsClimateUi.kt` 及预览链路各文件。
+
+测试命令 `./gradlew testDebugUnitTest assembleDebug --max-workers=1`，152 项全部通过。基于 `v1.4.64`（`c325f82`），未改动上游签名、包名和构建配置。
+
+**已知限制**：云端回写仅在打印完成且 App 在线时触发；无 RFID 耗材需手动绑定；官方 AMS 需手动标记来源；P1S 无远程烘干；同色续料需在线记录分段；拓竹云端接口为非公开接口，服务方变更可能失效。
+
+---
+
+## 来源与致谢
+
+> 云端耗材回写的核心思路参考自 [@Lycus0321/yuliang](https://github.com/Lycus0321/yuliang)，感谢其开源探索。本仓库在此基础上**重新实现**了登录、绑定、匹配、防重、回读校验与外置选择逻辑，非直接复制代码。
+
+其余功能域为本项目自主开发。源版项目 [daxiaamu/BambuMonitorPro](https://github.com/daxiaamu/BambuMonitorPro) 的全部功能与文档一并保留，版权归原作者所有。
+
+本地远端：`origin` = 上游 `daxiaamu/BambuMonitorPro`，`fork` = 本仓库 `AndyZhang0410/BambuMonitorPro`。
+
+---
+
+<details>
+<summary>以下为上游源版 README 原文（未改动）</summary>
+
 # 拓竹工作台 · BambuMonitorPro
 
 BambuMonitorPro 是用于拓竹打印机的 Android 横屏控制面板。通过局域网连接打印机，可查看打印进度、调整温度和风扇、管理 AMS 耗材，以及从存储卡选择文件打印。
@@ -309,3 +429,5 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 - [拓竹机型对照](https://wiki.bambuddy.cool/features/virtual-printer/) 和 [P1S MQTT 指令](https://github.com/Doridian/OpenBambuAPI/blob/main/mqtt.md) 和 [P1 相机帧](https://github.com/Doridian/OpenBambuAPI/blob/main/video.md)
 - [米家扫码及云端接口](https://github.com/Do1e/mijia-api) 和 [本地 MIoT 协议](https://github.com/rytilahti/python-miio)
 - [Home Assistant REST API](https://developers.home-assistant.io/docs/api/rest/)
+
+</details>
