@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
     var code by remember{mutableStateOf("")}
     var needCode by remember{mutableStateOf(false)}
     var message by remember{mutableStateOf("")}
+    var pickerSlot by remember{mutableStateOf<Spool?>(null)}
     val loggedIn=cfg.cloudToken.isNotBlank()
     LaunchedEffect(Unit){if(loggedIn)scope.launch{app.cloud.loadSpools()}}
     Tile(Modifier.fillMaxWidth()){
@@ -62,28 +63,8 @@ import kotlinx.coroutines.launch
             if(spools.isNotEmpty()){
                 PanelDivider()
                 Txt("料卷绑定",15,White,true)
-                Txt("手动绑定优先；未绑定时按云端打印机、AMS 和槽位自动匹配。换卷后请确认绑定。",13,Muted,lines=3)
-                spools.forEach{spool->
-                    val key=app.cloud.bindingKey(cfg.printer,spool.stockKey)
-                    val manual=cfg.cloudBindings[key]
-                    val automatic=if(manual==null)app.cloud.autoMatch(cfg.printer,spool,state.spools) else null
-                    val selected=manual ?: automatic?.id
-                    var expanded by remember{ mutableStateOf(false) }
-                    Box(Modifier.fillMaxWidth()){
-                        TextButton(onClick={expanded=true},enabled=state.spools.isNotEmpty()){
-                            Txt("${slotName(spool.number)} ${spool.displayLabel} → "+
-                                (state.spools.firstOrNull{it.id==selected}?.label ?: "选择云端耗材"),13,
-                                if(selected!=null)Mint else Amber,lines=2)
-                        }
-                        if(automatic!=null)Txt("已按云端槽位自动匹配",12,Muted)
-                        DropdownMenu(expanded=expanded,onDismissRequest={expanded=false}){
-                            state.spools.forEach{cloud->
-                                DropdownMenuItem(text={Txt(cloud.label,13,White,lines=2)},
-                                    onClick={app.cloud.bind(cfg.printer,spool.stockKey,cloud.id);expanded=false})
-                            }
-                        }
-                    }
-                }
+                Txt("按 AMS 分组显示本机槽位与云端耗材的对应关系。点槽位卡片右上角编辑按钮手动选择云端耗材；未绑定时按云端打印机、AMS 和槽位自动匹配。",13,Muted,lines=3)
+                CloudBindingGrid(app,spools,state.spools){picked->pickerSlot=picked}
             }else Txt("连接打印机后可绑定本地料卷。",13,Muted)
         }
         if(message.isNotEmpty())Txt(message,14,if(message.contains("成功") || message.contains("已"))Mint else Amber,lines=4)
@@ -101,5 +82,8 @@ import kotlinx.coroutines.launch
             Txt("待同步记录：${state.pending} 条",13,if(state.pending>0)Amber else Muted)
         }
         Hint("使用拓竹社区非公开接口，由拓竹接口变化可能导致失效。Token 使用应用现有的 Android Keystore 加密保存。不要同时在 yuliang 中重复记录同一任务。")
+    }
+    pickerSlot?.let{picked->
+        CloudSpoolPicker(app,picked,state.spools){pickerSlot=null}
     }
 }
